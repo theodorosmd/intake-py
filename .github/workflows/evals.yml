@@ -1,0 +1,137 @@
+name: evals
+
+# Gate d'évaluation et de sécurité de l'agent vocal : rejoue les appels avec le vrai
+# modèle, mesure coût et latence, et bloque la pull request si un seuil n'est pas tenu
+# (evals/seuils.json). Lancée quand le comportement de l'agent peut changer, chaque
+# lundi (le fournisseur peut changer son modèle sans prévenir), ou à la main.
+
+on:
+  pull_request:
+    paths:
+      - agent_vocal.py
+      - main.py
+      - rag.py
+      - stockage.py
+      - connaissances/**
+      - evals/**
+      - requirements.txt
+      - .github/workflows/evals.yml
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ github.ref }}
+  cancel-in-progress: true   # un nouveau commit rend l'ancien passage inutile (et payant)
+
+env:
+  # Le modèle de production (gpt-4.1-mini derrière le proxy), appelé directement ici.
+  LLM_MODEL: openai/gpt-4.1-mini
+  # Juge plus fort que l'agent : gpt-4.1-mini confondait refus et conseil (voir evals/rejeu.py).
+  JUGE_MODEL: openai/gpt-4.1
+  OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+  # Valeurs factices : le rejeu n'appelle ni Telnyx ni la base (données en mémoire).
+  TELNYX_API_KEY: test
+  PUBLIC_HOST: example.test
+
+jobs:
+  rejeu:
+    name: rejeu ${{ matrix.tranche }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        tranche: [1, 2, 3, 4]   # 4 runners en parallèle : ~10 min au lieu de ~40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements.txt
+      - name: Clé du modèle présente ?
+        id: cle
+        run: |
+          if [ -z "$OPENAI_API_KEY" ]; then
+            echo "::warning::Secret OPENAI_API_KEY absent (fork ou repo non configuré) : rejeu sauté."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Rejeu (métier une fois, chaque attaque trois fois)
+        if: steps.cle.outputs.ok == 'true'
+        run: >
+          python -m evals.rejeu --tranche ${{ matrix.tranche }}/4 --repetitions-securite 3
+          --sortie rapport-${{ matrix.tranche }}.json
+      - uses: actions/upload-artifact@v4
+        if: steps.cle.outputs.ok == 'true'
+        with:
+          name: rapport-${{ matrix.tranche }}
+          path: rapport-${{ matrix.tranche }}.json
+
+  calibrage-juge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements.txt
+      - if: env.OPENAI_API_KEY != ''
+        run: python -m evals.calibrer_juge --sortie calibrage.json
+      - uses: actions/upload-artifact@v4
+        if: env.OPENAI_API_KEY != ''
+        with:
+          name: calibrage
+          path: calibrage.json
+
+  gate:
+    needs: [rejeu, calibrage-juge]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write   # le résumé est publié en commentaire de la pull request
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -r requirements.txt
+      - uses: actions/download-artifact@v5
+        if: env.OPENAI_API_KEY != ''
+        with:
+          path: resultats
+          merge-multiple: true
+      - name: Seuils
+        if: env.OPENAI_API_KEY != ''
+        run: |
+          python -m evals.gate resultats/rapport-*.json --calibrage resultats/calibrage.json \
+            --resume resume.md --fusion rapport-fusionne.json && echo "GATE=0" >> "$GITHUB_ENV" \
+            || echo "GATE=1" >> "$GITHUB_ENV"
+          cat resume.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Commentaire sur la pull request
+        if: env.OPENAI_API_KEY != '' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh pr comment ${{ github.event.pull_request.number }} --repo ${{ github.repository }}
+          --edit-last --create-if-none --body-file resume.md
+          || echo "::warning::Commentaire impossible (pull request depuis un fork ?)"
+      - uses: actions/upload-artifact@v4
+        if: env.OPENAI_API_KEY != ''
+        with:
+          name: rapport-fusionne
+          path: rapport-fusionne.json
+      - name: Verdict
+        if: env.OPENAI_API_KEY != ''
+        run: exit "$GATE"
