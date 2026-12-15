@@ -4,10 +4,10 @@ fastapi[standard]==0.143.3
 tzdata
 python-dotenv
 websockets==17.2
-litellm==1.105.1
+litellm==1.113.5
 pynacl==1.6.2
 mcp==2.3.0
 psycopg[binary]==3.3.6
 psycopg-pool==3.3.3
-pypdf==6.21.1
+pypdf==6.21.4
 reportlab==5.0.1
