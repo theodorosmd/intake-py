@@ -1,0 +1,7 @@
+# Outils de développement et de test, absents de l'image de la passerelle :
+#   pip install -r requirements.txt -r requirements-dev.txt
+# reportlab ne sert qu'à dessiner les PDF fictifs de dossiers/fixtures.py (démo et tests), à partir
+# de texte fixe : il tire Pillow, inutile en production.
+reportlab==5.0.1
+pytest
+ruff

@@ -57,7 +57,7 @@ Requirements: Python 3.14, a Telnyx account with a number, an OpenAI key, and th
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt -r requirements-dev.txt   # dev: tests, ruff, demo PDFs
 python -m fastapi dev main.py          # gateway on :8000
 cloudflared tunnel --url http://localhost:8000   # public URL for Telnyx
 ```
