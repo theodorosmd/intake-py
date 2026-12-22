@@ -11,6 +11,7 @@ ou quand un outil reçoit caller_name, le nom est retenu et masqué partout ensu
 import logging
 import os
 import re
+from urllib.parse import unquote
 
 NUMERO = re.compile(r"(?<![\w/-])\+?\d[\d\s().-]{6,}\d(?![\w-])")
 CHIFFRES_DITS = re.compile(
@@ -22,6 +23,7 @@ CHIFFRES_DITS = re.compile(
     r"|forty|fifty|sixty|seventy|eighty|ninety)\b",
     re.IGNORECASE,
 )
+POURCENT = re.compile(r"%[0-9A-Fa-f]{2}")
 EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b")
 EPELE = re.compile(
     r"\b(?:[A-Za-z][-.]\s?){2,}[A-Za-z]\b|\b(?:[A-Za-z] ){2,}[A-Za-z]\b"
@@ -66,6 +68,10 @@ def _numero(trouve: re.Match) -> str:
 
 def masquer(texte: str) -> str:
     """Remplace noms, numéros, e-mails et noms épelés par des marqueurs."""
+    if POURCENT.search(texte):
+        # URL encodées (« from=%2B1555… » dans les lignes WebSocket d'uvicorn) : décodées d'abord,
+        # sinon le numéro passait sous le masque.
+        texte = unquote(texte)
     for trouve in PRESENTATION.finditer(texte):
         retenir_nom(trouve.group(1))
     for trouve in CHAMP_NOM.finditer(texte):
@@ -101,6 +107,12 @@ def installer() -> None:
             else:
                 record.msg = masquer(record.getMessage())
                 record.args = ()
+            if record.exc_info:
+                # La trace d'une exception cite souvent les valeurs (un numéro, un nom) : elle est
+                # mise en forme et masquée ici ; le Formatter réutilise exc_text tel quel.
+                record.exc_text = masquer(logging.Formatter().formatException(record.exc_info))
+            if record.stack_info:
+                record.stack_info = masquer(record.stack_info)
         except Exception:  # noqa: BLE001, S110 — un journal ne doit jamais faire planter l'appel
             pass
         return record

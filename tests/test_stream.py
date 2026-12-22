@@ -1,7 +1,9 @@
 import asyncio
 import base64
 import json
+import time
 from typing import ClassVar
+from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
@@ -81,8 +83,48 @@ def test_l_url_du_flux_est_signee_pour_cet_appel(monkeypatch):
     monkeypatch.setenv("PUBLIC_HOST", "gateway.example")
     url = telnyx_stream.url_flux("v3:abc", "+15551234567")
     assert url.startswith("wss://gateway.example/telnyx/media?call=v3%3Aabc")
-    assert telnyx_stream.signature_flux("v3:abc", "+15551234567") in url
-    assert telnyx_stream.signature_flux("v3:autre", "+15551234567") not in url
+    params = parse_qs(urlparse(url).query)
+    expire = int(params["exp"][0])
+    assert params["sig"][0] == telnyx_stream.signature_flux("v3:abc", expire)
+    assert telnyx_stream.signature_flux("v3:autre", expire) != params["sig"][0]
+    # Le numéro de l'appelant n'est plus dans l'URL : uvicorn journalise l'URL des WebSockets.
+    assert "5551234567" not in url and "from" not in params
+
+
+def _url_signee(appel: str, expire: int | None = None) -> str:
+    expire = expire or int(time.time()) + 60
+    return f"/telnyx/media?call={appel}&exp={expire}&sig={telnyx_stream.signature_flux(appel, expire)}"
+
+
+def test_le_flux_audio_expire_et_ne_sert_qu_une_fois(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
+    telnyx_stream._FLUX_OUVERTS.clear()
+    for url in (_url_signee("v3:vieux", int(time.time()) - 1), _url_signee("v3:abc", 10**10)):
+        if "v3:abc" in url:  # premier usage accepté, le second refusé
+            with client.websocket_connect(url) as ws:
+                ws.send_json({"event": "stop"})
+        try:
+            with client.websocket_connect(url) as ws:
+                ws.receive_json()
+            raise AssertionError("connexion acceptee")
+        except WebSocketDisconnect as fermeture:
+            assert fermeture.code == 1008
+
+
+def test_une_trame_illisible_termine_l_appel_proprement(monkeypatch):
+    monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
+    telnyx_stream._FLUX_OUVERTS.clear()
+    fini = []
+
+    async def faux_resume(id_appel, texte, appelant=""):
+        fini.append(id_appel)
+
+    monkeypatch.setattr(telnyx_stream, "resumer_appel", faux_resume)
+    with client.websocket_connect(_url_signee("v3:casse")) as ws:
+        ws.send_json({"event": "media", "media": {"payload": "pas du base64 !!"}})
+    assert fini == ["v3:casse"]  # la fin d'appel a bien eu lieu
 
 
 def test_seules_les_phrases_definitives_sont_gardees():
@@ -142,7 +184,7 @@ def test_appel_complet_salutation_puis_reponse(monkeypatch, tmp_path):
     monkeypatch.setattr(telnyx_stream, "ENREGISTREMENTS", tmp_path)
     monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
     monkeypatch.setenv("ENREGISTRER_AUDIO", "1")
-    signature = telnyx_stream.signature_flux("v3:abc", "+15551234567")
+    telnyx_stream._FLUX_OUVERTS.clear()
     stt = FauxSTT([{"transcript": "Hello", "is_final": True, "speech_final": True}])
 
     async def faux_ouvrir_stt():
@@ -159,7 +201,7 @@ def test_appel_complet_salutation_puis_reponse(monkeypatch, tmp_path):
     monkeypatch.setattr(agent_vocal, "phrases_llm", faux_llm)
     monkeypatch.setattr(agent_vocal, "synthese_vocale", fausse_voix)
     paquet = base64.b64encode(bytes([0xFF] * 160)).decode()  # 20 ms de silence
-    with client.websocket_connect(f"/telnyx/media?call=v3:abc&from=%2B15551234567&sig={signature}") as ws:
+    with client.websocket_connect(_url_signee("v3:abc")) as ws:
         ws.send_json({"event": "connected", "version": "1.0.0"})
         ws.send_json(
             {
@@ -211,10 +253,11 @@ class FauxClientHttp:
     async def __aexit__(self, *exc):
         return False
 
-    async def post(self, url, json):
+    async def post(self, url, json, headers=None):
         if FauxClientHttp.erreur:
             raise FauxClientHttp.erreur
         FauxClientHttp.envoye.append((url, json))
+        FauxClientHttp.entetes = headers or {}
         import httpx
 
         return httpx.Response(
@@ -229,6 +272,7 @@ def test_la_transcription_est_envoyee_au_resume(monkeypatch):
     url, corps = FauxClientHttp.envoye[0]
     assert url.endswith("/summarize")
     assert corps == {"call_id": "v3:abc", "text": "I was hurt in a car crash"}
+    assert "X-Internal-Token" in FauxClientHttp.entetes
 
 
 def test_pas_de_resume_sans_transcription(monkeypatch):

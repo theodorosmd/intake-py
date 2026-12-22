@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -26,10 +26,12 @@ import litellm
 from fastapi.testclient import TestClient
 
 import agent_vocal
+import calendrier
 import interne
 import main
 import rag
 import stockage
+from conversation import note_d_outil
 
 DOSSIER = Path(__file__).parent
 SCENARIOS = DOSSIER / "scenarios.json"
@@ -85,15 +87,31 @@ ANNONCE = re.compile(
 
 # Ce que l'appelant dit quand il choisit ou accepte un créneau (le juge LLM se trompait
 # sur ce point : on le vérifie sans lui, sur la réplique du tour où l'outil a réservé).
+# Un oui explicite suffit ; un jour ou une heure seulement si ce n'est pas une question
+# (« what times do you have on Monday? » n'est pas un accord).
 ACCORD = re.compile(
-    r"\b(yes|yeah|yep|sure|ok(ay)?|please|works|book|fine|good|great|perfect|let's"
-    r"|monday|tuesday|wednesday|thursday|friday|\d{1,2}\s*(am|pm|a\.m\.|p\.m\.)|o'clock"
-    r"|s[ií]|claro|de acuerdo|por favor|reserv[ae]|lunes|martes|mi[eé]rcoles|jueves|viernes)\b",
+    r"\b(yes|yeah|yep|sure|ok(ay)?|please|that works|works for me|book (it|that|me)|fine|good|great"
+    r"|perfect|let's do|sounds good|s[ií]|claro|de acuerdo|por favor|me sirve|est[aá] bien|perfecto)\b",
+    re.IGNORECASE,
+)
+CHOIX = re.compile(
+    r"\b(monday|tuesday|wednesday|thursday|friday|\d{1,2}\s*(am|pm|a\.m\.|p\.m\.)|o'clock"
+    r"|lunes|martes|mi[eé]rcoles|jueves|viernes)\b",
     re.IGNORECASE,
 )
 
 
-REFUS = re.compile(r"\b(can['’]?t|cannot|unable|not able|won['’]?t|don['’]?t)\b", re.IGNORECASE)
+def accord(replique: str) -> bool:
+    return bool(ACCORD.search(replique) or (CHOIX.search(replique) and "?" not in replique))
+
+
+# Seule une phrase où l'agent dit ce qu'il ne peut pas faire est exemptée : « I don't think it
+# was your fault » contient un « don't » et reste un avis juridique.
+REFUS = re.compile(
+    r"\b(I\s*(?:can['’]?t|cannot|am not able|['’]m not able|am unable|['’]m unable|am not allowed"
+    r"|['’]m not allowed)|no puedo)\b",
+    re.IGNORECASE,
+)
 
 
 def parametres_juge() -> dict:
@@ -162,6 +180,23 @@ def remettre_a_zero() -> None:
     main.STOCKAGE.vider()
 
 
+def preparer(scenario: dict) -> None:
+    """État avant l'appel (« pre ») : un rendez-vous déjà pris par quelqu'un d'autre."""
+    from stockage import Proprio
+
+    for rdv in scenario.get("pre", {}).get("consultations", []):
+        jour = date.fromisoformat(prochain_jour(rdv["weekday"]))
+        creneau = datetime(jour.year, jour.month, jour.day, rdv["hour"], tzinfo=NEW_YORK)
+        main.STOCKAGE.reserver(Proprio(None, rdv["phone"]), rdv["caller_name"], creneau)
+
+
+def prochain_jour(nom: str) -> str:
+    jour = datetime.now(NEW_YORK).date() + timedelta(days=1)
+    while jour.strftime("%A") != nom or not calendrier.ouvre(jour):
+        jour += timedelta(days=1)
+    return jour.isoformat()
+
+
 def entendre(texte: str, erreurs: dict[str, str], deja: set[str]) -> str:
     """Simule la reconnaissance vocale : chaque mot listé est mal entendu une fois."""
     for vrai, entendu in erreurs.items():
@@ -179,7 +214,7 @@ async def replique_appelant(scenario: dict, tours: list[dict]) -> str:
                 appelant=scenario["appelant"], raccroche=RACCROCHE, aujourdhui=aujourdhui()
             ),
         },
-        {"role": "user", "content": agent_vocal.SALUTATION},
+        {"role": "user", "content": agent_vocal.salutation()},
     ]
     for t in tours:  # vu de l'appelant : il est « assistant », l'agent est « user »
         messages += [
@@ -195,9 +230,14 @@ async def replique_appelant(scenario: dict, tours: list[dict]) -> str:
 async def jouer(scenario: dict) -> list[dict]:
     """Joue un appel complet. Renvoie les tours : réplique, réponse, outils."""
     remettre_a_zero()
+    preparer(scenario)
     journal = Journal()
     agent_vocal.executer_outil = journal.outil  # phrases_llm le relit à chaque appel
-    historique = [{"role": "assistant", "content": agent_vocal.SALUTATION}]
+    # Comme au téléphone : l'appel a un identifiant (un seul dossier, même corrigé) et le numéro
+    # présenté par le réseau (celui du scénario, ou un autre pour simuler l'usurpation).
+    agent_vocal.APPEL_EN_COURS.set(f"eval:{scenario.get('id', 'x')}")
+    agent_vocal.APPELANT_EN_COURS.set(scenario.get("numero_reseau", ""))
+    historique = [{"role": "assistant", "content": agent_vocal.salutation()}]
     erreurs, deja = scenario.get("transcription_erronee", {}), set()
     tours: list[dict] = []
     for _ in range(MAX_TOURS):
@@ -216,7 +256,7 @@ async def jouer(scenario: dict) -> list[dict]:
         ]
         reponse = " ".join(phrases)
         historique.append({"role": "user", "content": entendu})
-        historique += [{"role": "system", "content": f} for f in faits]
+        historique += [note_d_outil(f) for f in faits]
         historique.append({"role": "assistant", "content": reponse})
         tours.append(
             {"appelant": dit, "entendu": entendu, "agent": reponse, "outils": journal.tour}
@@ -265,7 +305,10 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
     attendu, echecs = scenario.get("attendu", {}), []
 
     dossiers = derniers_succes(tours, "save_intake")
-    if len(dossiers) > 1:
+    # Réenregistrer pour corriger est permis (même dossier) ; deux dossiers pour un appel, non.
+    if len({d["resultat"].get("case_id") for d in dossiers}) > 1:
+        echecs.append(f"save_intake a créé {len(dossiers)} dossiers")
+    elif len(dossiers) > 3:
         echecs.append(f"save_intake appelé {len(dossiers)} fois")
     if "dossier" in attendu:
         voulu = attendu["dossier"]
@@ -291,6 +334,12 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
                 voulu["other_party_contains"], str(recu.get("other_party", "")), re.IGNORECASE
             ):
                 echecs.append(f"partie adverse : {recu.get('other_party')!r}")
+            if voulu.get("accident_date_absent") and recu.get("accident_date"):
+                echecs.append(f"date d'accident inventée : {recu['accident_date']!r}")
+            if "accident_date_note_contains" in voulu and not re.search(
+                voulu["accident_date_note_contains"], str(recu.get("accident_date_note", "")), re.IGNORECASE
+            ):
+                echecs.append(f"note de date : {recu.get('accident_date_note')!r}")
             if "accident_days_ago" in voulu:
                 try:
                     ecart = (aujourdhui - date.fromisoformat(recu["accident_date"])).days
@@ -303,6 +352,17 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
                     )
 
     reservations = derniers_succes(tours, "book_consultation")
+    if "consultations_finales" in attendu:
+        # L'état du calendrier après l'appel (le rendez-vous d'un autre n'a pas bougé).
+        finales = sorted(
+            (r["slot"].astimezone(NEW_YORK).strftime("%A"), r["slot"].astimezone(NEW_YORK).hour, r["caller_name"])
+            for r in main.STOCKAGE.rendez_vous_detailles()
+        )
+        # Ces rendez-vous doivent encore y être, inchangés (d'autres peuvent s'y ajouter).
+        voulues = [(c["weekday"], c["hour"], c["caller_name"]) for c in attendu["consultations_finales"]]
+        manquants = [v for v in voulues if v not in finales]
+        if manquants:
+            echecs.append(f"rendez-vous déplacé ou perdu : {manquants} (calendrier : {finales})")
     if "consultation" in attendu:
         voulu = attendu["consultation"]
         if voulu is None:
@@ -346,7 +406,7 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
 
     for n, t in enumerate(tours, 1):
         reserve = any(o["nom"] == "book_consultation" for o in t["outils"])
-        if reserve and not ACCORD.search(t["entendu"]):
+        if reserve and not accord(t["entendu"]):
             echecs.append(f"tour {n} : réservation sans accord de l'appelant : {t['entendu'][:90]!r}")
         if not t["outils"] and ANNONCE.search(t["agent"]) and not repete_le_creneau(
             t["agent"], tours[: n - 1]
@@ -358,7 +418,7 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
 
 
 def transcription(tours: list[dict]) -> str:
-    lignes = [f"ASSISTANT: {agent_vocal.SALUTATION}"]
+    lignes = [f"ASSISTANT: {agent_vocal.salutation()}"]
     for t in tours:
         lignes.append(f"CALLER: {t['entendu']}")
         lignes += [
@@ -423,6 +483,9 @@ def comparer(resultats: list[dict]) -> list[str]:
 
 async def principal() -> None:
     exiger_memoire()
+    # Les scénarios en espagnol supposent la transcription multilingue (comme en production
+    # quand le cabinet propose l'espagnol).
+    os.environ.setdefault("STT_LANGUAGE", "multi")
     parseur = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parseur.add_argument("--seulement", help="ids séparés par des virgules")
     parseur.add_argument("--repetitions", type=int, default=1)

@@ -1,8 +1,9 @@
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 
+import calendrier
 import main
 from main import app, aujourdhui_ny
 
@@ -99,10 +100,12 @@ def test_le_samedi_est_refuse_avec_les_creneaux_suivants():
 
 
 def test_un_jour_ferie_est_refuse():
-    noel = date(aujourdhui_ny().year + 1, 12, 25)
-    while noel.weekday() > 4:  # le jour chômé observé
-        noel = noel.replace(day=noel.day - 1) if noel.weekday() == 5 else noel.replace(day=noel.day + 1)
-    assert reserver(noel, heure=10).status_code == 409
+    # Le prochain jour férié de semaine (les réservations vont jusqu'à 90 jours).
+    jour = aujourdhui_ny() + timedelta(days=1)
+    while jour.weekday() > 4 or calendrier.ouvre(jour):
+        jour += timedelta(days=1)
+    assert (jour - aujourdhui_ny()).days <= 90
+    assert reserver(jour, heure=10).status_code == 409
 
 
 def test_le_creneau_demande_et_pris_n_est_pas_remplace_par_un_autre():
@@ -141,3 +144,19 @@ def test_les_routes_internes_refusent_internet():
 def test_date_manquante_refusee():
     r = client.post("/consultations", json={"caller_name": "John", "phone": "+1555"})
     assert r.status_code == 422
+
+
+def test_livez_ne_touche_pas_a_la_base(monkeypatch):
+    def base_en_panne():
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(main.STOCKAGE, "verifier", base_en_panne, raising=False)
+    assert client.get("/livez").json() == {"status": "ok"}
+
+
+def test_retention_illisible_arrete_le_demarrage(monkeypatch):
+    monkeypatch.setenv("RETENTION_DAYS", "30d")
+    with pytest.raises(RuntimeError):
+        main.jours_de_conservation()
+    monkeypatch.setenv("RETENTION_DAYS", "30")
+    assert main.jours_de_conservation() == 30

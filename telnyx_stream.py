@@ -66,20 +66,51 @@ def ulaw_vers_pcm16(octets: bytes) -> bytes:
     return bytes(sortie)
 
 
-def signature_flux(call_control_id: str, appelant: str) -> str:
+VALIDITE_URL_FLUX = 300  # secondes : Telnyx ouvre le flux juste après le décrochage
+DUREE_MAX_APPEL = 45 * 60  # au-delà, l'appel est raccroché côté passerelle (ligne oubliée, robot)
+
+# Numéro de l'appelant par appel, gardé ici au lieu de l'URL du flux : uvicorn journalise l'URL
+# des WebSockets, et le numéro y apparaissait en clair (encodé %2B1…, que le masquage ne voyait
+# pas). Une seule copie de la passerelle (voir README) : la mémoire du processus suffit.
+_APPELANTS: dict[str, tuple[str, float]] = {}
+_FLUX_OUVERTS: dict[str, float] = {}
+
+
+def _oublier_anciens(maintenant: float) -> None:
+    for table in (_APPELANTS, _FLUX_OUVERTS):
+        for cle in [c for c, v in table.items() if (v[1] if isinstance(v, tuple) else v) < maintenant - 3600]:
+            table.pop(cle, None)
+
+
+def signature_flux(call_control_id: str, expire: int) -> str:
     """Signature de l'URL du flux audio : seul Telnyx, qui la reçoit de nous après un webhook
-    signé, peut ouvrir /telnyx/media pour cet appel. Avant, n'importe qui pouvait s'y connecter,
-    parler à l'agent (créer des dossiers, prendre des rendez-vous) et écraser la transcription
-    d'un vrai appel. La clé dérive de TELNYX_API_KEY : identique sur toutes les copies."""
+    signé, peut ouvrir /telnyx/media pour cet appel, une seule fois et avant `expire`. Avant,
+    une URL captée restait valable pour toujours et une seconde connexion écrasait la
+    transcription du vrai appel. La clé dérive de TELNYX_API_KEY : identique sur toutes les copies."""
     cle = hashlib.sha256(b"telnyx-media|" + os.environ.get("TELNYX_API_KEY", "").encode()).digest()
-    return hmac.new(cle, f"{call_control_id}|{appelant}".encode(), hashlib.sha256).hexdigest()
+    return hmac.new(cle, f"{call_control_id}|{expire}".encode(), hashlib.sha256).hexdigest()
 
 
-def url_flux(call_control_id: str, appelant: str) -> str:
-    requete = urlencode(
-        {"call": call_control_id, "from": appelant, "sig": signature_flux(call_control_id, appelant)}
-    )
+def url_flux(call_control_id: str, appelant: str = "") -> str:
+    maintenant = time.time()
+    _oublier_anciens(maintenant)
+    _APPELANTS[call_control_id] = (appelant, maintenant)
+    expire = int(maintenant) + VALIDITE_URL_FLUX
+    requete = urlencode({"call": call_control_id, "exp": expire, "sig": signature_flux(call_control_id, expire)})
     return f"wss://{os.environ['PUBLIC_HOST']}/telnyx/media?{requete}"
+
+
+def flux_autorise(call_control_id: str, expire: str, signature: str) -> bool:
+    """Signature valide, pas expirée, et premier usage de cette URL."""
+    if not call_control_id or not os.environ.get("TELNYX_API_KEY") or not expire.isdigit():
+        return False
+    if not hmac.compare_digest(signature.encode(), signature_flux(call_control_id, int(expire)).encode()):
+        return False
+    maintenant = time.time()
+    if int(expire) < maintenant or call_control_id in _FLUX_OUVERTS:
+        return False
+    _FLUX_OUVERTS[call_control_id] = maintenant
+    return True
 
 
 async def repondre(call_control_id: str, appelant: str = "") -> None:
@@ -156,11 +187,43 @@ async def lire_transcriptions(stt, tours=None, sur_parole=None) -> list[str]:
     return finales
 
 
-async def distribuer_tours(conv: Conversation, tours: asyncio.Queue) -> None:
-    """Salue, puis confie chaque phrase finie à la conversation, sans attendre."""
+SILENCE_RELANCE = 15  # secondes sans un mot de l'appelant, l'agent ne parlant pas
+AU_REVOIR = "I haven't heard anything, so I'll end the call now. Please call back anytime. Goodbye."
+AU_REVOIR_ES = "No le escucho, así que voy a terminar la llamada. Puede volver a llamar cuando quiera. Adiós."
+
+
+async def raccrocher(call_control_id: str) -> None:
+    entetes = {"Authorization": f"Bearer {os.environ.get('TELNYX_API_KEY', '')}"}
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.post(f"{TELNYX_API}/calls/{call_control_id}/actions/hangup", json={}, headers=entetes)
+    except httpx.HTTPError as erreur:
+        logger.warning("Raccrochage impossible : %r", erreur)
+
+
+async def distribuer_tours(conv: Conversation, tours: asyncio.Queue, id_appel: str = "") -> None:
+    """Salue, puis confie chaque phrase finie à la conversation, sans attendre.
+
+    Un appelant silencieux (ligne coupée sans raccrocher, téléphone posé) est relancé une fois,
+    puis l'appel se termine : avant, la ligne restait ouverte jusqu'à la durée maximale."""
     await conv.saluer()
+    relance = False
     while True:
-        phrase, fin_parole = await tours.get()
+        try:
+            phrase, fin_parole = await asyncio.wait_for(tours.get(), timeout=SILENCE_RELANCE)
+        except TimeoutError:
+            if conv.occupe():
+                continue  # l'agent parle ou réfléchit : ce n'est pas un silence de l'appelant
+            if not relance:
+                relance = True
+                await conv.dire(conv.phrase(agent_vocal.RELANCE, agent_vocal.RELANCE_ES), "relance")
+                continue
+            await conv.dire(conv.phrase(AU_REVOIR, AU_REVOIR_ES), "au-revoir")
+            await asyncio.sleep(6)  # le temps que la phrase soit jouée
+            if id_appel:
+                await raccrocher(id_appel)
+            return
+        relance = False
         conv.nouveau_tour(phrase, fin_parole)
 
 
@@ -196,33 +259,37 @@ def enregistrer(audio: bytes) -> Path | None:
 @router.websocket("/telnyx/media")
 async def media_stream(ws: WebSocket):
     appel = ws.query_params.get("call", "")
-    appelant = ws.query_params.get("from", "")
-    recue = ws.query_params.get("sig", "")
-    if not appel or not os.environ.get("TELNYX_API_KEY") or not hmac.compare_digest(
-        recue.encode(), signature_flux(appel, appelant).encode()
-    ):
-        logger.warning("Flux audio refuse : signature absente ou invalide")
+    if not flux_autorise(appel, ws.query_params.get("exp", ""), ws.query_params.get("sig", "")):
+        logger.warning("Flux audio refuse : signature absente, invalide, expiree ou deja utilisee")
         await ws.close(code=status.WS_1008_POLICY_VIOLATION)
         return
+    appelant = _APPELANTS.get(appel, ("", 0))[0]
     await ws.accept()
+    garder_audio = os.environ.get("ENREGISTRER_AUDIO") == "1"  # sinon, rien n'est gardé en mémoire
     audio = bytearray()
     tampon = bytearray()
     paquets = 0
+    octets = 0
     stt = None
     lecteur = None
     tours = asyncio.Queue()
     conv = Conversation(ws)
     agent = None
     id_appel = appel
+    debut = time.monotonic()
     try:
         while True:
+            if time.monotonic() - debut > DUREE_MAX_APPEL:
+                logger.warning("Appel coupe apres %d minutes", DUREE_MAX_APPEL // 60)
+                break
             message = await ws.receive_json()
             evenement = message.get("event")
             if evenement == "start":
-                logger.info("Stream demarre : %s", message["start"].get("media_format"))
+                logger.info("Stream demarre : %s", (message.get("start") or {}).get("media_format"))
                 # La tâche de l'agent copie le contexte à sa création : elle connaît l'appel.
                 agent_vocal.APPEL_EN_COURS.set(id_appel)
-                agent = asyncio.create_task(distribuer_tours(conv, tours))
+                agent_vocal.APPELANT_EN_COURS.set(appelant)
+                agent = asyncio.create_task(distribuer_tours(conv, tours, id_appel))
                 try:
                     stt = await ouvrir_stt()
                     lecteur = asyncio.create_task(
@@ -231,11 +298,13 @@ async def media_stream(ws: WebSocket):
                 except (OSError, websockets.WebSocketException) as erreur:
                     logger.warning("Transcription indisponible : %s", erreur)
                     # Sans transcription, l'agent n'entend rien : il le dit au lieu d'un silence.
-                    asyncio.create_task(conv.dire(agent_vocal.PANNE_ECOUTE, "panne"))
+                    asyncio.create_task(conv.dire(agent_vocal.PANNE_ECOUTE, "panne"))  # avant tout échange : en anglais
             elif evenement == "media":
                 morceau = base64.b64decode(message["media"]["payload"])
                 paquets += 1
-                audio += morceau
+                octets += len(morceau)
+                if garder_audio:
+                    audio += morceau
                 tampon += morceau
                 if stt and len(tampon) >= TAILLE_ENVOI:
                     try:
@@ -253,18 +322,38 @@ async def media_stream(ws: WebSocket):
                 logger.info("Evenement stream : %s", evenement)
     except WebSocketDisconnect:
         logger.info("WebSocket fermee")
-    if agent:
-        agent.cancel()
-    await conv.terminer()
-    logger.info(
-        "%d paquets, %d octets, %.1f s d'audio", paquets, len(audio), len(audio) / 8000
-    )
-    if audio and (chemin := enregistrer(bytes(audio))):
-        logger.info("Audio enregistre : %s", chemin)
-    finales = []
-    if stt:
-        finales = await terminer_stt(stt, lecteur, tampon)
-    await resumer_appel(id_appel, " ".join(finales), appelant)
+    except Exception as erreur:  # noqa: BLE001 - trame illisible : on termine l'appel proprement
+        logger.warning("Flux audio interrompu : %s", type(erreur).__name__)
+    finally:
+        # Quoi qu'il arrive (trame invalide, coupure), l'agent s'arrête, la transcription se
+        # ferme et l'appel est gardé : avant, une seule trame illisible sautait tout cela.
+        if agent:
+            agent.cancel()
+        try:
+            await conv.terminer()
+        except Exception:  # noqa: BLE001
+            logger.warning("Fin de conversation incomplete")
+        logger.info("%d paquets, %.1f s d'audio", paquets, octets / 8000)
+        if audio and (chemin := enregistrer(bytes(audio))):
+            logger.info("Audio enregistre : %s", chemin)
+        finales = []
+        if stt:
+            finales = await terminer_stt(stt, lecteur, tampon)
+        await resumer_appel(id_appel, transcription_de(conv, finales), appelant)
+
+
+def transcription_de(conv: Conversation, finales: list[str]) -> str:
+    """Les deux voix (« Caller: » / « Agent: ») : seules, les réponses de l'appelant ne disaient
+    pas à quoi elles répondaient (« Were you hurt? » / « Yes. »). Sans tour d'appelant, le texte
+    brut de la transcription."""
+    lignes = [
+        f"{'Caller' if m['role'] == 'user' else 'Agent'}: {m['content'].strip()}"
+        for m in conv.historique
+        if m["role"] in ("user", "assistant") and (m.get("content") or "").strip()
+    ]
+    if any(ligne.startswith("Caller:") for ligne in lignes):
+        return "\n".join(lignes)
+    return " ".join(finales)
 
 
 ESSAIS_RESUME = 3
@@ -292,9 +381,13 @@ async def resumer_appel(id_appel: str, texte: str, appelant: str = "") -> None:
     resume = None
     for essai in range(ESSAIS_RESUME):
         try:
-            async with httpx.AsyncClient(timeout=30) as http:
+            # 45 s : plus que le délai du worker (15 s, une tentative) et du proxy LiteLLM ; avant,
+            # la passerelle relançait pendant que le worker travaillait encore (dépense doublée).
+            async with httpx.AsyncClient(timeout=45) as http:
                 reponse = await http.post(
-                    f"{WORKER_URL}/summarize", json={"call_id": base["call_id"], "text": texte}
+                    f"{WORKER_URL}/summarize",
+                    json={"call_id": base["call_id"], "text": texte},
+                    headers={"X-Internal-Token": os.environ.get("INTERNAL_TOKEN", "")},
                 )
                 reponse.raise_for_status()
             resume = reponse.json()

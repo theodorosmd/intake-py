@@ -27,6 +27,11 @@ WHERE c.phone_key ~ '^[2-9][0-9]{9}$'
 UPDATE consultations c SET phone_key = '+' || c.phone_key
 WHERE c.phone_key ~ '^1[2-9][0-9]{9}$'
   AND NOT EXISTS (SELECT 1 FROM consultations d WHERE d.phone_key = '+' || c.phone_key);
+-- Ce qui reste sous l'ancienne forme a un double en E.164 (le même appelant, réservé deux fois) :
+-- on garde la réservation en E.164, la plus récente.
+DELETE FROM consultations c
+WHERE (c.phone_key ~ '^[2-9][0-9]{9}$' AND EXISTS (SELECT 1 FROM consultations d WHERE d.phone_key = '+1' || c.phone_key))
+   OR (c.phone_key ~ '^1[2-9][0-9]{9}$' AND EXISTS (SELECT 1 FROM consultations d WHERE d.phone_key = '+' || c.phone_key));
 
 -- Suivi d'un dossier par le cabinet (tableau de bord) : étape et avocat chargé.
 -- Une ligne n'existe qu'une fois le dossier touché ; sans elle, le dossier est « new ».
@@ -57,6 +62,43 @@ CREATE TABLE IF NOT EXISTS case_notes (
 CREATE INDEX IF NOT EXISTS case_notes_case ON case_notes (case_id, created_at);
 -- Retrouver le dossier d'un appel (résumé, enregistrement en double par l'agent).
 CREATE INDEX IF NOT EXISTS intake_cases_call ON intake_cases ((data->>'call_id'));
+
+-- Un rendez-vous appartient à un dossier (case_id), ou à un numéro tant que l'appel n'a pas
+-- encore de dossier. Avant, un numéro n'avait qu'un rendez-vous : deux personnes d'une famille
+-- ne pouvaient pas réserver chacune, et corriger un numéro déplaçait le rendez-vous d'un autre.
+ALTER TABLE consultations ADD COLUMN IF NOT EXISTS case_id text REFERENCES intake_cases ON DELETE CASCADE;
+ALTER TABLE consultations DROP CONSTRAINT IF EXISTS consultations_phone_key_key;
+CREATE UNIQUE INDEX IF NOT EXISTS consultations_par_dossier ON consultations (case_id) WHERE case_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS consultations_par_numero ON consultations (phone_key) WHERE case_id IS NULL;
+-- Rendez-vous d'avant : rattachés au dossier le plus récent de ce numéro, s'il n'en a pas déjà un.
+UPDATE consultations c SET case_id = m.case_id
+FROM (
+    SELECT DISTINCT ON (k.slot) k.slot, i.case_id
+    FROM consultations k JOIN intake_cases i ON i.data->>'phone' = k.phone_key
+    WHERE k.case_id IS NULL AND NOT EXISTS (SELECT 1 FROM consultations x WHERE x.case_id = i.case_id)
+    ORDER BY k.slot, i.created_at DESC
+) m
+WHERE c.slot = m.slot;
+
+-- Contraintes des tables créées avant qu'elles n'existent (CREATE TABLE IF NOT EXISTS ne touche
+-- pas une table existante) : appliquées aux nouvelles écritures (NOT VALID ne relit pas l'existant).
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_followup_status_check') THEN
+        ALTER TABLE case_followup ADD CONSTRAINT case_followup_status_check
+            CHECK (status IN ('new', 'contacted', 'consult_booked', 'retained', 'declined')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_followup_conflict_check_check') THEN
+        ALTER TABLE case_followup ADD CONSTRAINT case_followup_conflict_check_check
+            CHECK (conflict_check IN ('pending', 'clear', 'conflict')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_notes_kind_check') THEN
+        ALTER TABLE case_notes ADD CONSTRAINT case_notes_kind_check CHECK (kind IN ('note', 'event')) NOT VALID;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'case_notes_role_check') THEN
+        ALTER TABLE case_notes ADD CONSTRAINT case_notes_role_check CHECK (role IN ('attorney', 'staff')) NOT VALID;
+    END IF;
+END $$;
 
 -- Une ligne par appel : la transcription est écrite dès la fin de l'appel (status = pending),
 -- le résumé du summary-worker la complète ensuite (status = done, ou failed).

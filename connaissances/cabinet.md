@@ -10,4 +10,4 @@ The firm cannot help with a divorce, a custody or other family law matter, a cri
 The office is open Monday to Friday, 9 AM to 6 PM New York time, and is located in Lower Manhattan. This intake line is answered at any time, day or night, by the AI assistant. The office is closed on weekends and federal holidays.
 
 ## Languages
-The attorneys and staff speak English and Spanish. This phone line works in English only. A caller who prefers Spanish can ask for the consultation to be held in Spanish.
+The attorneys and staff speak English and Spanish. A caller who prefers Spanish can have the consultation held in Spanish, and the firm can call them back in Spanish. For other languages, the firm arranges an interpreter.

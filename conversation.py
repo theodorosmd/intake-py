@@ -12,10 +12,17 @@ import agent_vocal
 logger = logging.getLogger("uvicorn.error")
 
 MOTS_POUR_INTERROMPRE = 2  # « No, wait » suffit ; un « uh » isolé ne coupe pas
+# Un seul mot coupe aussi l'agent quand c'est un ordre clair : un appelant qui dit « Stop! »
+# ou « Wait » ne doit pas entendre la fin de la phrase.
+MOTS_QUI_COUPENT = {"stop", "wait", "no", "hold", "sorry", "para", "espere", "espera", "perdón", "perdon"}
 DELAI_GRACE = (
     1.0  # pendant la 1re seconde d'un son, on ne coupe pas : c'est surtout de l'écho
 )
 SEUIL_ECHO = 0.75  # part des mots de l'appelant déjà présents dans ce que dit l'agent
+
+
+def note_d_outil(fait: str) -> dict:
+    return {"role": "user", "content": f"(Gateway note, not said by the caller) {fait}"}
 
 
 class Conversation:
@@ -29,7 +36,7 @@ class Conversation:
 
     def __init__(self, ws):
         self.ws = ws
-        self.historique = [{"role": "assistant", "content": agent_vocal.SALUTATION}]
+        self.historique = [{"role": "assistant", "content": agent_vocal.salutation()}]
         self.non_repondu: list[str] = []
         self.tache: asyncio.Task | None = None
         # sons envoyés dont Telnyx n'a pas encore confirmé la fin
@@ -42,9 +49,12 @@ class Conversation:
         )
 
     async def saluer(self) -> None:
+        texte = agent_vocal.salutation()
+        # « One moment. » est synthétisé pendant que la salutation joue : prêt au premier outil.
+        asyncio.create_task(agent_vocal.prechauffer_voix())
         try:
-            audio = await agent_vocal.synthese_vocale(agent_vocal.SALUTATION)
-            await self.envoyer_voix(audio, "salutation", agent_vocal.SALUTATION)
+            audio = await agent_vocal.synthese_vocale(texte)
+            await self.envoyer_voix(audio, "salutation", texte)
         except Exception:
             logger.exception("Salutation impossible")
 
@@ -89,9 +99,17 @@ class Conversation:
             return False
         return sum(m in agent for m in mots) / len(mots) >= SEUIL_ECHO
 
+    def espagnol(self) -> bool:
+        return agent_vocal.en_espagnol(self.historique)
+
+    def phrase(self, anglais: str, espagnol: str) -> str:
+        return espagnol if self.espagnol() else anglais
+
     async def appelant_parle(self, texte: str) -> None:
         """Appelé à chaque texte, même provisoire : l'appelant a-t-il coupé l'agent ?"""
-        if len(texte.split()) < MOTS_POUR_INTERROMPRE or not self.occupe():
+        mots = re.findall(r"[\wñáéíóú]+", texte.lower())
+        ordre = len(mots) == 1 and mots[0] in MOTS_QUI_COUPENT
+        if (len(mots) < MOTS_POUR_INTERROMPRE and not ordre) or not self.occupe():
             return
         if self.parle:  # l'agent parle : on se méfie de l'écho de son propre son
             if time.monotonic() - self.debut_son < DELAI_GRACE:
@@ -153,7 +171,7 @@ class Conversation:
         except Exception:
             logger.exception("Le tour a echoue, l'agent continue")
             if not dites:  # rien n'a été dit : l'appelant ne doit pas rester dans le silence
-                await self.dire(agent_vocal.REPLI, "repli")
+                await self.dire(self.phrase(agent_vocal.REPLI, agent_vocal.REPLI_ES), "repli")
         finally:
             self.noter_faits(texte, consommees, dites, faits)
 
@@ -167,7 +185,9 @@ class Conversation:
         if not dites:  # le tour n'est pas encore dans l'historique : on l'y met
             del self.non_repondu[:consommees]
             self.historique.append({"role": "user", "content": texte})
-        self.historique += [{"role": "system", "content": f} for f in faits]
+        # Une note de la passerelle, pas une consigne : rôle « user » marqué comme tel (les
+        # résultats d'outils ne passent plus en « system »).
+        self.historique += [note_d_outil(f) for f in faits]
 
     def enregistrer_mesure(
         self, fin_parole: float, debut_llm: float, premier: dict

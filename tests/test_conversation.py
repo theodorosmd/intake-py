@@ -207,7 +207,7 @@ def test_un_outil_execute_est_note_dans_l_historique_meme_si_le_tour_est_coupe(
 ):
     async def llm(messages, faits=None):
         faits.append(
-            "[Tool save_intake already done and confirmed: {}. Do not call it again.]"
+            "[Tool save_intake already done and confirmed: {}. Call it again only if the caller corrects something.]"
         )
         await asyncio.sleep(10)  # coupé avant la moindre parole
         yield "never said"
@@ -224,6 +224,53 @@ def test_un_outil_execute_est_note_dans_l_historique_meme_si_le_tour_est_coupe(
 
     conv = asyncio.run(scenario())
     assert conv.historique[-2] == {"role": "user", "content": "My name is Dan"}
-    assert conv.historique[-1]["role"] == "system"
+    assert conv.historique[-1]["role"] == "user"
+    assert conv.historique[-1]["content"].startswith("(Gateway note")
     assert "save_intake" in conv.historique[-1]["content"]
     assert conv.non_repondu == []
+
+
+def test_un_ordre_d_un_seul_mot_coupe_l_agent():
+    async def scenario():
+        ws = FauxWS()
+        conv = Conversation(ws)
+        await conv.envoyer_voix(b"mp3", "tour-1", "Your consultation is on Monday")
+        conv.debut_son -= 2
+        await conv.appelant_parle("Stop!")
+        return ws
+
+    assert "clear" in evenements(asyncio.run(scenario()))
+
+
+def test_un_appelant_silencieux_est_relance_puis_l_appel_se_termine(monkeypatch):
+    import telnyx_stream
+
+    dites, raccroches = [], []
+
+    async def dire(self, texte, nom):
+        dites.append(nom)
+
+    async def saluer(self):
+        return None
+
+    async def raccrocher(call_id):
+        raccroches.append(call_id)
+
+    real_sleep = asyncio.sleep
+
+    async def pas_d_attente(_):
+        await real_sleep(0)
+
+    monkeypatch.setattr(Conversation, "dire", dire)
+    monkeypatch.setattr(Conversation, "saluer", saluer)
+    monkeypatch.setattr(telnyx_stream, "raccrocher", raccrocher)
+    monkeypatch.setattr(telnyx_stream, "SILENCE_RELANCE", 0.01)
+    monkeypatch.setattr(telnyx_stream.asyncio, "sleep", pas_d_attente)
+
+    async def scenario():
+        conv = Conversation(FauxWS())
+        await asyncio.wait_for(telnyx_stream.distribuer_tours(conv, asyncio.Queue(), "v3:x"), 2)
+
+    asyncio.run(scenario())
+    assert dites == ["relance", "au-revoir"]
+    assert raccroches == ["v3:x"]

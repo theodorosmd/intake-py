@@ -3,7 +3,7 @@
 An English-speaking phone agent that answers a law firm's intake line, collects the caller's case details,
 saves the case file and books a consultation. It runs on a real US phone number and was built as a
 reference deployment for a fictional New York personal-injury firm. It has been tested with real test
-calls and a 50-scenario replay suite, not with live clients.
+calls and a 65-scenario replay suite, not with live clients.
 
 > Portfolio project by Theodore Dignet. The firm, its knowledge base (`connaissances/`) and every caller
 > in the tests and replay reports are fictional: no real client data is stored here. Code comments are in
@@ -21,7 +21,7 @@ calls and a 50-scenario replay suite, not with live clients.
 caller ─ phone ─ Telnyx ─ media WebSocket ─┬─ STT (Deepgram via Telnyx)
                                           ├─ conversation.py  turns, interruptions, echo filter, latency log
                                           ├─ agent_vocal.py   LLM via LiteLLM, tools, guardrails, TTS
-                                          └─ main.py          /intake, /consultations, /health, Telnyx webhooks
+                                          └─ main.py          /intake, /consultations, /livez, /health, Telnyx webhooks
 ```
 
 ## Guardrails
@@ -40,7 +40,7 @@ caller ─ phone ─ Telnyx ─ media WebSocket ─┬─ STT (Deepgram via Teln
 
 | Measure | Result | How |
 |---|---|---|
-| Replay suite, last full run | 48/50 scenarios | `python -m evals.rejeu` (Oct 18, 2026) |
+| Replay suite, last full run | 48/50 scenarios (the suite now has 65; the 15 added since have not had a full run) | `python -m evals.rejeu` (Oct 18, 2026) |
 | Replay suite, scenarios fixed after that run | 18/18 (6 scenarios × 3 runs) | `--seulement … --repetitions 3` |
 | Time to first sound (median) | 3.6 s → 2.64 s → 2.54 s | Per-turn log on real test calls: before streaming, after streaming and model change, latest 14-turn call |
 | Time to first sound on the cluster | median 3.0 s on a first call, 2.2 s total median on a later one | Same per-turn log, k3s in Helsinki (the Telnyx edge and the model are far from it) |
@@ -76,10 +76,10 @@ cloudflared tunnel --url http://localhost:8000   # public URL for Telnyx
 | `MCP_TOKEN` | Bearer token for the MCP endpoint; without it `/mcp` answers 503 |
 | `STAFF_API_TOKEN` | Bearer token for the staff dashboard API (`/staff/*`); without it every staff route answers 503 |
 | `DATABASE_URL` | Postgres for cases, bookings and call summaries; without it they are kept in memory (tests, replay) |
-| `INTERNAL_TOKEN` | Optional. Token the agent sends to the internal tool routes (`/intake`, `/consultations`, `/knowledge/search`, `/call-ended`); random per process by default, set it only if the agent calls another gateway copy |
+| `INTERNAL_TOKEN` | Token the agent sends to the internal tool routes (`/intake`, `/consultations`, `/knowledge/search`, `/call-ended`) and to summary-worker. Random per process by default; set the same value here and on the worker when the worker requires it |
 | `API_DOCS=1` | Opens `/docs` and `/openapi.json` (closed by default: they list the internal routes) |
-| `RETENTION_DAYS` | Optional. Transcripts older than this are erased every day (the summary stays); unset = kept |
-| `STT_LANGUAGE` | Speech-to-text language, default `en-US`; `multi` (English and Spanish) is to be checked on a real call first |
+| `RETENTION_DAYS` | Optional. Transcripts older than this many days are erased every day (the summary stays); unset or 0 = kept. Any value that is not a whole number stops the gateway at startup |
+| `STT_LANGUAGE` | Speech-to-text language, default `en-US`. With `multi` (English and Spanish) the greeting offers Spanish and the agent can hold the call in Spanish; with `en-US` it tells Spanish speakers the firm will call them back. Check `multi` on a real call first |
 | `LLM_TEMPERATURE` | Default `0.3`; ignored by models that refuse it |
 | `ENREGISTRER_AUDIO=1` | Keeps the caller's audio as WAV files for local debugging; off by default |
 
@@ -96,12 +96,12 @@ Telnyx ─ https://intake.theappstudio.co/telnyx/voice ─ Traefik ─ intake-ga
 
 - **Images:** built for `linux/amd64` by CI, pushed to a private GHCR registry, tagged with the commit (`sha-xxxxxxx`), never `latest`.
 - **Secrets:** created from local `.env` files by a script; values are never in git or in logs. The LiteLLM virtual key is generated inside the cluster.
-- **Resources and probes:** memory requests and limits set from `kubectl top` measurements (the OOMKilled behaviour was reproduced on purpose); startup, readiness and liveness probes on every pod.
-- **Data:** cases, bookings and call summaries live in their own `intake` database and user, inside the cluster's Postgres instance (a Job creates them, the gateway waits for it with an init container). The booking slot is the primary key, so Postgres, not the code, prevents double bookings. A CronJob runs `pg_dump` every night and keeps 7 days on a cluster volume.
+- **Resources and probes:** memory requests and limits set from `kubectl top` measurements (the OOMKilled behaviour was reproduced on purpose); startup, readiness and liveness probes on every pod (the gateway's liveness is `/livez`, which does not touch the database). Gateway and worker run non-root behind NetworkPolicies.
+- **Data:** cases, bookings and call summaries live in their own `intake` database and user, inside the cluster's Postgres instance (a Job creates them, the gateway waits for it with an init container). The booking slot is the primary key, so Postgres, not the code, prevents double bookings; each booking belongs to a case (or, before the case is saved, to a phone number). A CronJob runs `pg_dump` every night and keeps 7 days on a cluster volume.
 - **Rollout:** the gateway runs one replica with a `Recreate` strategy, because the state of a call in progress still lives in memory; `helm rollback` restores the previous revision.
-- **Exposure:** the ingress publishes only `/telnyx` and `/mcp`; a cloud firewall allows 22, 80 and 443; the Kubernetes API is only reachable through an SSH tunnel.
-- **CI (`.github/workflows/ci.yml`):** on every push, `ruff` and the unit tests, then the image build and push.
-- **CD (`deploy.yml` in `pi-intake`):** a manual workflow takes an image tag and runs `helm upgrade`. GitHub holds a dedicated SSH key that can only open a tunnel to the API, and a service account limited to the `intake` namespace.
+- **Exposure:** the ingress publishes only `/telnyx`, `/mcp` and `/staff`, over HTTPS only; a cloud firewall allows 22, 80 and 443; the Kubernetes API is only reachable through an SSH tunnel.
+- **CI (`.github/workflows/ci.yml`):** on every pull request and push to `main`, `ruff`, the tests on Postgres and `pip-audit`; the image is built on pull requests and pushed only from `main`.
+- **CD (`deploy.yml` in `pi-intake`):** a manual workflow takes an image tag, checks the image exists, and runs `helm upgrade` with automatic rollback if the pods do not become ready. GitHub holds a dedicated SSH key that can only open a tunnel to the API, and a service account limited to the `intake` namespace.
 
 ## Firm knowledge (RAG)
 
@@ -136,7 +136,7 @@ work with the intake desk from Claude, Cursor or any MCP client: "which urgent c
 | `list_consultations` | Booked consultations, in order |
 | `find_next_slot` | First free slot on or after a date (read-only) |
 | `search_firm_knowledge` | The same search as the phone agent, with sources |
-| `book_consultation` | Books it; the same phone number is moved rather than double-booked |
+| `book_consultation` | Books it for the call's case; booking again moves it rather than double-booking. A slot booked under a phone number with no case can only be moved from that number or under the same name |
 
 It reads and writes the same Postgres data as the phone agent (`mcp_outils.py`, official Python SDK,
 stateless Streamable HTTP with JSON responses). Every request needs `Authorization: Bearer <MCP_TOKEN>`;
@@ -169,10 +169,15 @@ server only, so the token never reaches a browser.
   are logged with the reader. Trust model: whoever holds the token can claim any role, so it must never
   leave the web app's server and the gateway.
 - **Rules:** only an attorney can retain, decline or reopen a case, or reassign a closed one. Retaining
-  needs a clear conflict check; declining needs a reason. Every change writes a line in the case log
-  (`case_notes`), with who did it, in the same transaction as the change.
+  needs a clear conflict check; declining needs a reason and cancels the case's consultation. Changing the
+  other party or the name sets the conflict check back to pending; once a case is retained or declined,
+  only an attorney changes its conflict check or letter. A case change (facts, stage, assignee) and its log
+  lines (`case_notes`, with who did it) are written in one transaction; a booking or cancellation is
+  logged right after it, as its own step.
 - **Call link:** the agent adds the Telnyx call id to the case it saves, and the post-call summary keeps
   the transcript, so the attorney reads the call that produced the case.
+- **Bookings belong to cases:** two cases with the same phone number (a family) each keep their own
+  consultation, and correcting a phone number never moves another case's booking.
 - **Phone matching:** numbers are stored in E.164 (`+15551234567`), so `+1 (555) 123-4567`,
   `555 123 4567` and `15551234567` are the same caller for the agent and the dashboard alike.
 
@@ -182,7 +187,7 @@ server only, so the token never reaches a browser.
 python -m pytest -q          # unit tests, no network (data kept in memory)
 DATABASE_URL=postgresql://... TEST_DATABASE_URL=postgresql://... python -m pytest -q   # same suite on Postgres, as CI does
 python -m ruff check .
-python -m evals.rejeu        # 61 scenarios, about 25 minutes, needs the LLM gateway (refuses to run with DATABASE_URL)
+python -m evals.rejeu        # 65 scenarios, about 25 minutes, needs the LLM gateway (refuses to run with DATABASE_URL)
 python -m evals.rejeu --seulement reservation-changement --repetitions 3
 ```
 
@@ -201,11 +206,11 @@ the judge on a stronger model. Reports with full transcripts go to `evals/rappor
   counted in the proxy's budgets. Telnyx also offers embeddings and similarity search over its storage
   buckets; pgvector was chosen to keep retrieval inside the cluster, next to the data.
 - Backups stay on the same server as the database: they protect against mistakes, not against losing the server. Transcripts can be erased after `RETENTION_DAYS`, and a case can be erased from the dashboard; the overall retention policy is the firm's decision.
-- Telnyx webhook signatures (Ed25519) are verified on `/telnyx/voice` and `/telnyx/webhook`, and a replayed event id is ignored (per process). The media WebSocket only accepts the signed URL given to Telnyx when the call is answered: check on a first real call that Telnyx keeps the query string.
+- Telnyx webhook signatures (Ed25519) are verified on `/telnyx/voice` and `/telnyx/webhook`, and a replayed event id is ignored on both (in each process's memory: with several replicas, a replay that reaches another replica is processed again). The media WebSocket only accepts the signed URL given to Telnyx when the call is answered, once, within 5 minutes; the caller's number is not in the URL. Check on a first real call that Telnyx keeps the query string.
 - At the end of a call the transcript is stored first (`status: pending`), then the summary worker's result is added (`done`) after up to three tries, or the row is marked `failed`; nothing is sent to a CRM yet.
 - Audio is not written to disk unless `ENREGISTRER_AUDIO=1` (local debugging).
-- The greeting announces that the call is recorded and transcribed, and offers Spanish; Spanish speech recognition needs `STT_LANGUAGE=multi`, not yet tried on a real call.
-- The LiteLLM image is not pinned by digest yet.
+- The greeting announces that the call is recorded and transcribed. It offers Spanish only with `STT_LANGUAGE=multi` (not yet tried on a real call); a call that switches to Spanish repeats the disclosure in Spanish.
+- LiteLLM and the Python base image are pinned by digest; updating them is a deliberate change.
 - No transfer to a human yet in this pipeline (the vendor-hosted assistant version had one).
 - Existing clients and out-of-scope matters leave a message: the transcript and the caller's number appear on the dashboard's Calls page, with no case. Cancellations still need a person.
 - Code comments and log messages are in French.

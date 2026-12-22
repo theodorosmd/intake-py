@@ -8,10 +8,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from stockage import CreneauPris, Memoire, Postgres
+from stockage import CreneauPris, Memoire, Postgres, Proprio
 
 NEW_YORK = ZoneInfo("America/New_York")
 URL = os.environ.get("TEST_DATABASE_URL")
+
+
+def P(tel: str) -> Proprio:
+    return Proprio(None, tel)
 
 
 @pytest.fixture(params=["memoire", "postgres"])
@@ -43,26 +47,26 @@ def test_dossiers_du_plus_recent_au_plus_ancien(stockage):
 
 
 def test_reserver_puis_deplacer_le_meme_numero(stockage):
-    assert stockage.reserver("15551234567", "John", creneau(3)) is None
-    ancien = stockage.reserver("15551234567", "John", creneau(4))
+    assert stockage.reserver(P("15551234567"), "John", creneau(3)) is None
+    ancien = stockage.reserver(P("15551234567"), "John", creneau(4))
     assert ancien == creneau(3)
     assert stockage.rendez_vous() == [(creneau(4), "John")]
     assert stockage.creneaux_pris() == {creneau(4)}
 
 
 def test_un_creneau_pris_est_refuse(stockage):
-    stockage.reserver("15551234567", "John", creneau(3))
+    stockage.reserver(P("15551234567"), "John", creneau(3))
     with pytest.raises(CreneauPris):
-        stockage.reserver("15559876543", "Ann", creneau(3))
+        stockage.reserver(P("15559876543"), "Ann", creneau(3))
     # Le refus ne doit rien avoir défait : John garde son rendez-vous
     assert stockage.rendez_vous() == [(creneau(3), "John")]
 
 
 def test_un_refus_ne_supprime_pas_l_ancien_rendez_vous(stockage):
-    stockage.reserver("15551234567", "John", creneau(3))
-    stockage.reserver("15559876543", "Ann", creneau(4))
+    stockage.reserver(P("15551234567"), "John", creneau(3))
+    stockage.reserver(P("15559876543"), "Ann", creneau(4))
     with pytest.raises(CreneauPris):
-        stockage.reserver("15559876543", "Ann", creneau(3))
+        stockage.reserver(P("15559876543"), "Ann", creneau(3))
     assert stockage.rendez_vous() == [(creneau(3), "John"), (creneau(4), "Ann")]
 
 
@@ -71,7 +75,7 @@ def test_deux_reservations_simultanees_un_seul_gagnant(stockage):
 
     def reserver(tel: str) -> None:
         try:
-            stockage.reserver(tel, tel, creneau(5))
+            stockage.reserver(P(tel), tel, creneau(5))
             resultats.append("ok")
         except CreneauPris:
             resultats.append("pris")
@@ -92,7 +96,7 @@ def test_les_resumes_sont_remplaces_par_appel(stockage):
 
 
 def test_les_dates_reviennent_a_l_heure_de_new_york(stockage):
-    stockage.reserver("15551234567", "John", creneau(3, 14))
+    stockage.reserver(P("15551234567"), "John", creneau(3, 14))
     (slot, _), = stockage.rendez_vous()
     assert slot.astimezone(NEW_YORK).hour == 14
     assert slot.utcoffset() == creneau(3, 14).utcoffset()
@@ -132,12 +136,12 @@ def test_notes_dans_l_ordre_et_par_dossier(stockage):
 
 
 def test_rendez_vous_detailles_puis_annulation(stockage):
-    stockage.reserver("15551234567", "John", creneau(3))
+    stockage.reserver(P("15551234567"), "John", creneau(3))
     (rdv,) = stockage.rendez_vous_detailles()
     assert (rdv["slot"], rdv["caller_name"], rdv["phone_key"]) == (creneau(3), "John", "15551234567")
     assert rdv["booked_at"].tzinfo is not None
-    assert stockage.annuler("15551234567") == creneau(3)
-    assert stockage.annuler("15551234567") is None
+    assert stockage.annuler(P("15551234567")) == creneau(3)
+    assert stockage.annuler(P("15551234567")) is None
     assert stockage.rendez_vous_detailles() == []
     assert stockage.creneaux_pris() == set()
 
