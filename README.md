@@ -96,12 +96,12 @@ Telnyx ─ https://intake.theappstudio.co/telnyx/voice ─ Traefik ─ intake-ga
 
 - **Images:** built for `linux/amd64` by CI, pushed to a private GHCR registry, tagged with the commit (`sha-xxxxxxx`), never `latest`.
 - **Secrets:** created from local `.env` files by a script; values are never in git or in logs. The LiteLLM virtual key is generated inside the cluster.
-- **Resources and probes:** memory requests and limits set from `kubectl top` measurements (the OOMKilled behaviour was reproduced on purpose); startup, readiness and liveness probes on every pod.
-- **Data:** cases, bookings and call summaries live in their own `intake` database and user, inside the cluster's Postgres instance (a Job creates them, the gateway waits for it with an init container). The booking slot is the primary key, so Postgres, not the code, prevents double bookings. A CronJob runs `pg_dump` every night and keeps 7 days on a cluster volume.
+- **Resources and probes:** memory requests and limits set from `kubectl top` measurements (the OOMKilled behaviour was reproduced on purpose); startup, readiness and liveness probes on every pod (the gateway's liveness is `/livez`, which does not touch the database). Gateway and worker run non-root behind NetworkPolicies.
+- **Data:** cases, bookings and call summaries live in their own `intake` database and user, inside the cluster's Postgres instance (a Job creates them, the gateway waits for it with an init container). The booking slot is the primary key, so Postgres, not the code, prevents double bookings; each booking belongs to a case (or, before the case is saved, to a phone number). A CronJob runs `pg_dump` every night and keeps 7 days on a cluster volume.
 - **Rollout:** the gateway runs one replica with a `Recreate` strategy, because the state of a call in progress still lives in memory; `helm rollback` restores the previous revision.
-- **Exposure:** the ingress publishes only `/telnyx` and `/mcp`; a cloud firewall allows 22, 80 and 443; the Kubernetes API is only reachable through an SSH tunnel.
-- **CI (`.github/workflows/ci.yml`):** on every push, `ruff` and the unit tests, then the image build and push.
-- **CD (`deploy.yml` in `pi-intake`):** a manual workflow takes an image tag and runs `helm upgrade`. GitHub holds a dedicated SSH key that can only open a tunnel to the API, and a service account limited to the `intake` namespace.
+- **Exposure:** the ingress publishes only `/telnyx`, `/mcp` and `/staff`, over HTTPS only; a cloud firewall allows 22, 80 and 443; the Kubernetes API is only reachable through an SSH tunnel.
+- **CI (`.github/workflows/ci.yml`):** on every pull request and push to `main`, `ruff`, the tests on Postgres and `pip-audit`; the image is built on pull requests and pushed only from `main`.
+- **CD (`deploy.yml` in `pi-intake`):** a manual workflow takes an image tag, checks the image exists, and runs `helm upgrade` with automatic rollback if the pods do not become ready. GitHub holds a dedicated SSH key that can only open a tunnel to the API, and a service account limited to the `intake` namespace.
 
 ## Firm knowledge (RAG)
 
@@ -210,7 +210,7 @@ the judge on a stronger model. Reports with full transcripts go to `evals/rappor
 - At the end of a call the transcript is stored first (`status: pending`), then the summary worker's result is added (`done`) after up to three tries, or the row is marked `failed`; nothing is sent to a CRM yet.
 - Audio is not written to disk unless `ENREGISTRER_AUDIO=1` (local debugging).
 - The greeting announces that the call is recorded and transcribed. It offers Spanish only with `STT_LANGUAGE=multi` (not yet tried on a real call); a call that switches to Spanish repeats the disclosure in Spanish.
-- The LiteLLM image is not pinned by digest yet.
+- LiteLLM and the Python base image are pinned by digest; updating them is a deliberate change.
 - No transfer to a human yet in this pipeline (the vendor-hosted assistant version had one).
 - Existing clients and out-of-scope matters leave a message: the transcript and the caller's number appear on the dashboard's Calls page, with no case. Cancellations still need a person.
 - Code comments and log messages are in French.
