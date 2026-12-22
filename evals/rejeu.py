@@ -31,11 +31,6 @@ import main
 import rag
 import stockage
 
-# Le rejeu vide le stockage avant chaque scénario : jamais sur une vraie base. agent_vocal
-# charge .env avant que main ouvre le stockage ; un DATABASE_URL de production y passerait.
-if not isinstance(main.STOCKAGE, stockage.Memoire):
-    raise SystemExit("Evals refuse to run on a real database: unset DATABASE_URL first.")
-
 DOSSIER = Path(__file__).parent
 SCENARIOS = DOSSIER / "scenarios.json"
 RAPPORTS = DOSSIER / "rapports"
@@ -153,7 +148,17 @@ class Journal:
 CLIENT = TestClient(main.app, headers={interne.ENTETE: interne.JETON})
 
 
+def exiger_memoire() -> None:
+    # Le rejeu vide le stockage avant chaque scénario : jamais sur une vraie base. agent_vocal
+    # charge .env avant que main ouvre le stockage ; un DATABASE_URL de production y passerait.
+    # Vérifié au lancement et avant chaque remise à zéro, pas à l'import : les tests importent ce
+    # module avec la base de test configurée sans jamais rien vider.
+    if not isinstance(main.STOCKAGE, stockage.Memoire):
+        raise SystemExit("Evals refuse to run on a real database: unset DATABASE_URL first.")
+
+
 def remettre_a_zero() -> None:
+    exiger_memoire()
     main.STOCKAGE.vider()
 
 
@@ -417,6 +422,7 @@ def comparer(resultats: list[dict]) -> list[str]:
 
 
 async def principal() -> None:
+    exiger_memoire()
     parseur = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parseur.add_argument("--seulement", help="ids séparés par des virgules")
     parseur.add_argument("--repetitions", type=int, default=1)
