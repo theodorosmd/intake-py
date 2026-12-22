@@ -7,4 +7,4 @@ The firm works on a contingency fee: the client pays no attorney fee unless mone
 The first consultation is free and comes with no obligation to hire the firm.
 
 ## Case expenses
-Case expenses, such as filing fees, medical records or expert reports, are paid by the firm while the case is open. How they are handled at the end is explained in the written fee agreement.
+Case expenses, such as filing fees, medical records or expert reports, are advanced by the firm while the case is open. They are usually repaid out of the money recovered; the written fee agreement explains exactly how, including what happens if nothing is recovered.

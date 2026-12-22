@@ -1,8 +1,8 @@
-import httpx
 from fastapi.testclient import TestClient
 
-import main
+import telnyx_stream
 from main import app
+from stockage import STOCKAGE
 
 client = TestClient(app)
 
@@ -15,30 +15,45 @@ class FausseReponse:
         return {"call_id": "call-1", "injured": True, "method": "llm"}
 
 
-def test_call_ended_transmet_au_worker(monkeypatch):
-    envoye = {}
+class FauxClient:
+    def __init__(self, envoye=None, erreur=None, **_):
+        self.envoye, self.erreur = envoye, erreur
 
-    def faux_post(url, json, timeout):
-        envoye["url"] = url
-        envoye["json"] = json
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_):
+        return False
+
+    async def post(self, url, json, headers=None):
+        if self.erreur:
+            raise self.erreur
+        self.envoye.update(url=url, json=json)
         return FausseReponse()
 
-    monkeypatch.setattr(main.httpx, "post", faux_post)
-    r = client.post(
-        "/call-ended", json={"call_id": "call-1", "transcript": "I was hurt"}
-    )
+
+def test_call_ended_garde_puis_resume(monkeypatch):
+    envoye = {}
+    monkeypatch.setattr(telnyx_stream.httpx, "AsyncClient", lambda **_: FauxClient(envoye))
+    r = client.post("/call-ended", json={"call_id": "call-1", "transcript": "I was hurt"})
     assert r.status_code == 200
     assert r.json()["summary"]["method"] == "llm"
     assert envoye["url"].endswith("/summarize")
     assert envoye["json"] == {"call_id": "call-1", "text": "I was hurt"}
+    assert STOCKAGE.resume("call-1")["transcript"] == "I was hurt"
 
 
-def test_worker_en_panne_renvoie_502(monkeypatch):
-    def worker_mort(url, json, timeout):
-        raise httpx.ConnectError("connexion refusee")
+def test_worker_en_panne_garde_la_transcription(monkeypatch):
+    import httpx
 
-    monkeypatch.setattr(main.httpx, "post", worker_mort)
-    r = client.post(
-        "/call-ended", json={"call_id": "call-1", "transcript": "I was hurt"}
+    async def sans_pause(_):
+        return None
+
+    monkeypatch.setattr(telnyx_stream.asyncio, "sleep", sans_pause)
+    monkeypatch.setattr(
+        telnyx_stream.httpx, "AsyncClient", lambda **_: FauxClient(erreur=httpx.ConnectError("refus"))
     )
+    r = client.post("/call-ended", json={"call_id": "call-2", "transcript": "I was hurt"})
     assert r.status_code == 502
+    assert STOCKAGE.resume("call-2")["status"] == "failed"
+    assert STOCKAGE.resume("call-2")["transcript"] == "I was hurt"

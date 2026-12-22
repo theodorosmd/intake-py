@@ -88,3 +88,20 @@ def test_le_nom_est_appris_quand_l_agent_remercie():
     c.NOMS_CONNUS.clear()
     c.masquer("Thank you, Marlowe.")
     assert c.masquer("Marlowe called twice") == "[NOM] called twice"
+
+
+def test_les_traces_d_exception_et_les_url_encodees_sont_masquees(caplog):
+    import logging
+
+    import confidentialite
+
+    confidentialite.installer()
+    journal = logging.getLogger("test.trace")
+    try:
+        raise ValueError("bad phone +12125550123 for caller")
+    except ValueError:
+        journal.exception("Echec")
+    journal.warning('"WebSocket /telnyx/media?call=v3:a&from=%2B12125550123" [accepted]')
+    texte = "\n".join(caplog.handler.format(r) for r in caplog.records)
+    assert "2125550123" not in texte
+    assert "[TEL]" in texte and "ValueError" in texte

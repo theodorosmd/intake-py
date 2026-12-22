@@ -14,9 +14,10 @@ import math
 import os
 import threading
 from collections.abc import Iterable
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
+from zoneinfo import ZoneInfo
 
 SCHEMA = Path(__file__).with_name("schema.sql")
 
@@ -30,6 +31,26 @@ SUIVI_VIDE = {
 }
 
 
+# Les dates reviennent dans le fuseau du cabinet, en mémoire comme en base (Postgres règle
+# TIME ZONE à la connexion) : avant, la mémoire répondait en UTC et la base en -05:00.
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def _maintenant() -> datetime:
+    return datetime.now(NEW_YORK)
+
+
+class Proprio(NamedTuple):
+    """À qui est un rendez-vous : un dossier, ou un numéro tant que le dossier n'existe pas.
+
+    Avant, un rendez-vous appartenait à un numéro de téléphone : deux personnes d'une même
+    famille ne pouvaient pas avoir chacune le leur, corriger un numéro déplaçait le rendez-vous
+    d'un autre dossier, et un appelant qui citait le numéro d'un autre déplaçait son créneau."""
+
+    case_id: str | None
+    phone: str
+
+
 class CreneauPris(Exception):
     """Le créneau a été pris entre le calcul et l'écriture (deux réservations simultanées)."""
 
@@ -39,16 +60,19 @@ class Stockage(Protocol):
     def fermer(self) -> None: ...
     def vider(self) -> None: ...
     def enregistrer_dossier(self, case_id: str, dossier: dict) -> None: ...
+    def enregistrer_dossier_d_appel(self, call_id: str, nouvel_id: str, dossier: dict) -> str: ...
     def dossiers(self) -> list[tuple[str, dict]]: ...
     def dossier(self, case_id: str) -> dict | None: ...
     def dossier_par_appel(self, call_id: str) -> str | None: ...
     def supprimer_dossier(self, case_id: str) -> bool: ...
     def creneaux_pris(self) -> set[datetime]: ...
-    def reserver(self, cle_tel: str, nom: str, creneau: datetime) -> datetime | None: ...
+    def reserver(self, proprio: Proprio, nom: str, creneau: datetime) -> datetime | None: ...
     def rendez_vous(self) -> list[tuple[datetime, str]]: ...
-    def rendez_vous_de(self, cle_tel: str) -> datetime | None: ...
+    def rendez_vous_de(self, proprio: Proprio) -> datetime | None: ...
+    def nom_du_rendez_vous(self, proprio: Proprio) -> str | None: ...
+    def rattacher(self, phone: str, case_id: str) -> None: ...
     def enregistrer_resume(self, call_id: str, resume: dict) -> None: ...
-    def resumes(self, transcriptions: bool = True) -> list[dict]: ...
+    def resumes(self, transcriptions: bool = True, limite: int | None = None) -> list[dict]: ...
     def resume(self, call_id: str) -> dict | None: ...
     def supprimer_resume(self, call_id: str) -> None: ...
     def purger_transcriptions(self, avant: datetime) -> int: ...
@@ -58,12 +82,12 @@ class Stockage(Protocol):
     def mettre_a_jour_suivi(self, case_id: str, changements: dict) -> None: ...
     def modifier_suivi(
         self, case_id: str, changements: dict, evenements: list[tuple[str, str, str]],
-        statut_attendu: str | None = None,
+        statut_attendu: str | None = None, faits: dict | None = None,
     ) -> bool: ...
     def ajouter_note(self, case_id: str, kind: str, auteur: str, role: str, texte: str) -> dict: ...
     def notes(self, case_id: str) -> list[dict]: ...
     def rendez_vous_detailles(self) -> list[dict]: ...
-    def annuler(self, cle_tel: str) -> datetime | None: ...
+    def annuler(self, proprio: Proprio) -> datetime | None: ...
     # Base de connaissances (RAG). `vider` n'y touche pas : ce n'est pas une donnée d'appel.
     def empreintes_connaissances(self) -> dict[str, str]: ...
     def enregistrer_connaissances(self, morceaux_vecteurs: list) -> None: ...
@@ -72,22 +96,22 @@ class Stockage(Protocol):
 
 
 class Memoire:
-    """Tout en mémoire. `reserver` renvoie l'ancien créneau de ce numéro, s'il y en avait un."""
+    """Tout en mémoire. `reserver` renvoie l'ancien créneau de ce propriétaire, s'il y en avait un."""
 
     def __init__(self) -> None:
         self._dossiers: dict[str, dict] = {}
-        self._reservations: dict[datetime, str] = {}
-        self._par_tel: dict[str, datetime] = {}
+        # créneau -> {"nom", "phone", "case_id", "booked_at"}
+        self._reservations: dict[datetime, dict] = {}
         self._resumes: dict[str, dict] = {}
         self._connaissances: dict[str, tuple] = {}  # id -> (morceau, vecteur)
         self._crees: dict[str, datetime] = {}
         self._suivis: dict[str, dict] = {}
         self._notes: list[dict] = []
-        self._reserve_le: dict[datetime, tuple[str, datetime]] = {}  # créneau -> (clé tél., date)
         self._resume_le: dict[str, datetime] = {}
         self._numeros_notes = itertools.count(1)
         # Les routes synchrones de FastAPI tournent dans un pool de threads : sans verrou, deux
-        # réservations simultanées pouvaient prendre le même créneau.
+        # réservations simultanées pouvaient prendre le même créneau, et parcourir un
+        # dictionnaire pendant qu'un autre thread l'écrit lève « dictionary changed size ».
         self._verrou = threading.RLock()
 
     def preparer(self) -> None:
@@ -97,20 +121,28 @@ class Memoire:
         pass
 
     def vider(self) -> None:
-        for table in (
-            self._dossiers, self._reservations, self._par_tel, self._resumes,
-            self._crees, self._suivis, self._reserve_le, self._resume_le,
-        ):
-            table.clear()
-        self._notes.clear()
+        with self._verrou:
+            for table in (
+                self._dossiers, self._reservations, self._resumes,
+                self._crees, self._suivis, self._resume_le,
+            ):
+                table.clear()
+            self._notes.clear()
 
     def enregistrer_dossier(self, case_id: str, dossier: dict) -> None:
         with self._verrou:
             self._dossiers[case_id] = dossier
-            self._crees.setdefault(case_id, datetime.now(UTC))
+            self._crees.setdefault(case_id, _maintenant())
+
+    def enregistrer_dossier_d_appel(self, call_id: str, nouvel_id: str, dossier: dict) -> str:
+        with self._verrou:
+            case_id = self.dossier_par_appel(call_id) or nouvel_id
+            self.enregistrer_dossier(case_id, dossier)
+            return case_id
 
     def dossier_par_appel(self, call_id: str) -> str | None:
-        return next((i for i, d in self._dossiers.items() if d.get("call_id") == call_id), None)
+        with self._verrou:
+            return next((i for i, d in self._dossiers.items() if d.get("call_id") == call_id), None)
 
     def supprimer_dossier(self, case_id: str) -> bool:
         with self._verrou:
@@ -119,45 +151,73 @@ class Memoire:
             self._crees.pop(case_id, None)
             self._suivis.pop(case_id, None)
             self._notes[:] = [n for n in self._notes if n["case_id"] != case_id]
+            # Comme ON DELETE CASCADE en base : le rendez-vous du dossier part avec lui.
+            for creneau in [c for c, r in self._reservations.items() if r["case_id"] == case_id]:
+                del self._reservations[creneau]
             return True
 
     def dossiers(self) -> list[tuple[str, dict]]:
-        return list(reversed(self._dossiers.items()))  # le plus récent d'abord
+        with self._verrou:
+            return list(reversed(self._dossiers.items()))  # le plus récent d'abord
 
     def dossier(self, case_id: str) -> dict | None:
         return self._dossiers.get(case_id)
 
     def creneaux_pris(self) -> set[datetime]:
-        return set(self._reservations)
-
-    def reserver(self, cle_tel: str, nom: str, creneau: datetime) -> datetime | None:
         with self._verrou:
-            # Comme en base : le même numéro peut reprendre son propre créneau.
-            if creneau in self._reservations and self._par_tel.get(cle_tel) != creneau:
+            return set(self._reservations)
+
+    def _creneau_de(self, proprio: Proprio) -> datetime | None:
+        for creneau, r in self._reservations.items():
+            if (r["case_id"] == proprio.case_id) if proprio.case_id else (
+                r["case_id"] is None and r["phone"] == proprio.phone
+            ):
+                return creneau
+        return None
+
+    def reserver(self, proprio: Proprio, nom: str, creneau: datetime) -> datetime | None:
+        with self._verrou:
+            ancien = self._creneau_de(proprio)
+            # Comme en base : le même propriétaire peut reprendre son propre créneau.
+            if creneau in self._reservations and ancien != creneau:
                 raise CreneauPris(creneau.isoformat())
-            ancien = self._par_tel.pop(cle_tel, None)
             if ancien is not None:
-                self._reservations.pop(ancien, None)
-                self._reserve_le.pop(ancien, None)
-            self._reservations[creneau] = nom
-            self._par_tel[cle_tel] = creneau
-            self._reserve_le[creneau] = (cle_tel, datetime.now(UTC))
+                del self._reservations[ancien]
+            self._reservations[creneau] = {
+                "nom": nom, "phone": proprio.phone, "case_id": proprio.case_id, "booked_at": _maintenant(),
+            }
             return ancien
 
     def rendez_vous(self) -> list[tuple[datetime, str]]:
-        return sorted(self._reservations.items())
+        with self._verrou:
+            return sorted((c, r["nom"]) for c, r in self._reservations.items())
 
-    def rendez_vous_de(self, cle_tel: str) -> datetime | None:
-        return self._par_tel.get(cle_tel)
+    def rendez_vous_de(self, proprio: Proprio) -> datetime | None:
+        with self._verrou:
+            return self._creneau_de(proprio)
+
+    def nom_du_rendez_vous(self, proprio: Proprio) -> str | None:
+        with self._verrou:
+            creneau = self._creneau_de(proprio)
+            return self._reservations[creneau]["nom"] if creneau else None
+
+    def rattacher(self, phone: str, case_id: str) -> None:
+        with self._verrou:
+            if self._creneau_de(Proprio(case_id, phone)) is not None:
+                return
+            creneau = self._creneau_de(Proprio(None, phone))
+            if creneau is not None:
+                self._reservations[creneau]["case_id"] = case_id
 
     def enregistrer_resume(self, call_id: str, resume: dict) -> None:
         with self._verrou:
             self._resumes.pop(call_id, None)  # le plus récent en tête, comme en base
             self._resumes[call_id] = resume
-            self._resume_le[call_id] = datetime.now(UTC)
+            self._resume_le[call_id] = _maintenant()
 
-    def resumes(self, transcriptions: bool = True) -> list[dict]:
-        tous = list(reversed(self._resumes.values()))
+    def resumes(self, transcriptions: bool = True, limite: int | None = None) -> list[dict]:
+        with self._verrou:
+            tous = list(reversed(self._resumes.values()))[:limite]
         if transcriptions:
             return tous
         return [{k: v for k, v in r.items() if k != "transcript"} for r in tous]
@@ -166,19 +226,22 @@ class Memoire:
         return self._resumes.get(call_id)
 
     def supprimer_resume(self, call_id: str) -> None:
-        self._resumes.pop(call_id, None)
-        self._resume_le.pop(call_id, None)
+        with self._verrou:
+            self._resumes.pop(call_id, None)
+            self._resume_le.pop(call_id, None)
 
     def purger_transcriptions(self, avant: datetime) -> int:
         nb = 0
-        for call_id, recu in self._resume_le.items():
-            if recu < avant and "transcript" in self._resumes.get(call_id, {}):
-                self._resumes[call_id].pop("transcript")
-                nb += 1
+        with self._verrou:
+            for call_id, recu in self._resume_le.items():
+                if recu < avant and "transcript" in self._resumes.get(call_id, {}):
+                    self._resumes[call_id].pop("transcript")
+                    nb += 1
         return nb
 
     def dossiers_suivis(self, limite: int | None = None) -> list[dict]:
-        lignes = [self._ligne(case_id, dossier) for case_id, dossier in self.dossiers()]
+        with self._verrou:
+            lignes = [self._ligne(case_id, dossier) for case_id, dossier in self.dossiers()]
         return lignes[:limite] if limite else lignes
 
     def _ligne(self, case_id: str, dossier: dict) -> dict:
@@ -190,22 +253,29 @@ class Memoire:
         }
 
     def dossier_suivi(self, case_id: str) -> dict | None:
-        dossier = self._dossiers.get(case_id)
-        return self._ligne(case_id, dossier) if dossier is not None else None
+        with self._verrou:
+            dossier = self._dossiers.get(case_id)
+            return self._ligne(case_id, dossier) if dossier is not None else None
 
     def mettre_a_jour_suivi(self, case_id: str, changements: dict) -> None:
         self.modifier_suivi(case_id, changements, [])
 
     def modifier_suivi(
         self, case_id: str, changements: dict, evenements: list[tuple[str, str, str]],
-        statut_attendu: str | None = None,
+        statut_attendu: str | None = None, faits: dict | None = None,
     ) -> bool:
         with self._verrou:
+            if case_id not in self._dossiers:
+                return False  # dossier effacé entre-temps (en base : rien à verrouiller)
             suivi = self._suivis.get(case_id, dict(SUIVI_VIDE))
             if statut_attendu is not None and suivi["status"] != statut_attendu:
                 return False
+            if faits:
+                # Seuls les champs changés sont fusionnés, sous le verrou : deux corrections
+                # simultanées de champs différents gardent toutes les deux leur valeur.
+                self._dossiers[case_id] = {**self._dossiers[case_id], **faits}
             if changements:
-                suivi = {**suivi, **changements, "updated_at": datetime.now(UTC)}
+                suivi = {**suivi, **changements, "updated_at": _maintenant()}
                 self._suivis[case_id] = suivi
             for auteur, role, texte in evenements:
                 self.ajouter_note(case_id, "event", auteur, role, texte)
@@ -220,31 +290,33 @@ class Memoire:
                 "author": auteur,
                 "role": role,
                 "body": texte,
-                "created_at": datetime.now(UTC),
+                "created_at": _maintenant(),
             }
             self._notes.append(note)
             return note
 
     def notes(self, case_id: str) -> list[dict]:
-        return [n for n in self._notes if n["case_id"] == case_id]
+        with self._verrou:
+            return [n for n in self._notes if n["case_id"] == case_id]
 
     def rendez_vous_detailles(self) -> list[dict]:
-        return [
-            {
-                "slot": creneau,
-                "caller_name": nom,
-                "phone_key": self._reserve_le[creneau][0],
-                "booked_at": self._reserve_le[creneau][1],
-            }
-            for creneau, nom in self.rendez_vous()
-        ]
-
-    def annuler(self, cle_tel: str) -> datetime | None:
         with self._verrou:
-            creneau = self._par_tel.pop(cle_tel, None)
+            return [
+                {
+                    "slot": creneau,
+                    "caller_name": r["nom"],
+                    "phone_key": r["phone"],
+                    "case_id": r["case_id"],
+                    "booked_at": r["booked_at"],
+                }
+                for creneau, r in sorted(self._reservations.items())
+            ]
+
+    def annuler(self, proprio: Proprio) -> datetime | None:
+        with self._verrou:
+            creneau = self._creneau_de(proprio)
             if creneau is not None:
-                self._reservations.pop(creneau, None)
-                self._reserve_le.pop(creneau, None)
+                del self._reservations[creneau]
             return creneau
 
     def empreintes_connaissances(self) -> dict[str, str]:
@@ -322,6 +394,23 @@ class Postgres:
                 (case_id, json.dumps(dossier)),
             )
 
+    def enregistrer_dossier_d_appel(self, call_id: str, nouvel_id: str, dossier: dict) -> str:
+        """Un appel n'a qu'un dossier, même si l'agent enregistre deux fois en même temps :
+        un verrou consultatif par appel sérialise « chercher puis créer »."""
+        with self._connexion() as connexion, connexion.transaction():
+            connexion.execute("SELECT pg_advisory_xact_lock(hashtext('call:' || %s))", (call_id,))
+            ligne = connexion.execute(
+                "SELECT case_id FROM intake_cases WHERE data->>'call_id' = %s ORDER BY created_at LIMIT 1",
+                (call_id,),
+            ).fetchone()
+            case_id = ligne[0] if ligne else nouvel_id
+            connexion.execute(
+                """INSERT INTO intake_cases (case_id, data) VALUES (%s, %s)
+                   ON CONFLICT (case_id) DO UPDATE SET data = EXCLUDED.data""",
+                (case_id, json.dumps(dossier)),
+            )
+        return case_id
+
     def dossier_par_appel(self, call_id: str) -> str | None:
         with self._connexion() as connexion:
             ligne = connexion.execute(
@@ -355,18 +444,26 @@ class Postgres:
         with self._connexion() as connexion:
             return {slot for (slot,) in connexion.execute("SELECT slot FROM consultations")}
 
-    def reserver(self, cle_tel: str, nom: str, creneau: datetime) -> datetime | None:
+    @staticmethod
+    def _filtre(proprio: Proprio) -> tuple[str, tuple]:
+        if proprio.case_id:
+            return "case_id = %s", (proprio.case_id,)
+        return "case_id IS NULL AND phone_key = %s", (proprio.phone,)
+
+    def reserver(self, proprio: Proprio, nom: str, creneau: datetime) -> datetime | None:
         import psycopg
 
+        condition, valeurs = self._filtre(proprio)
         with self._connexion() as connexion:
             try:
                 with connexion.transaction():
                     ancien = connexion.execute(
-                        "DELETE FROM consultations WHERE phone_key = %s RETURNING slot", (cle_tel,)
+                        f"DELETE FROM consultations WHERE {condition} RETURNING slot", valeurs
                     ).fetchone()
                     connexion.execute(
-                        "INSERT INTO consultations (slot, caller_name, phone_key) VALUES (%s, %s, %s)",
-                        (creneau, nom, cle_tel),
+                        """INSERT INTO consultations (slot, caller_name, phone_key, case_id)
+                           VALUES (%s, %s, %s, %s)""",
+                        (creneau, nom, proprio.phone, proprio.case_id),
                     )
             except psycopg.errors.UniqueViolation as erreur:
                 raise CreneauPris(creneau.isoformat()) from erreur
@@ -381,12 +478,28 @@ class Postgres:
                 )
             ]
 
-    def rendez_vous_de(self, cle_tel: str) -> datetime | None:
+    def rendez_vous_de(self, proprio: Proprio) -> datetime | None:
+        condition, valeurs = self._filtre(proprio)
+        with self._connexion() as connexion:
+            ligne = connexion.execute(f"SELECT slot FROM consultations WHERE {condition}", valeurs).fetchone()
+        return ligne[0] if ligne else None
+
+    def nom_du_rendez_vous(self, proprio: Proprio) -> str | None:
+        condition, valeurs = self._filtre(proprio)
         with self._connexion() as connexion:
             ligne = connexion.execute(
-                "SELECT slot FROM consultations WHERE phone_key = %s", (cle_tel,)
+                f"SELECT caller_name FROM consultations WHERE {condition}", valeurs
             ).fetchone()
         return ligne[0] if ligne else None
+
+    def rattacher(self, phone: str, case_id: str) -> None:
+        with self._connexion() as connexion:
+            connexion.execute(
+                """UPDATE consultations SET case_id = %s
+                   WHERE case_id IS NULL AND phone_key = %s
+                     AND NOT EXISTS (SELECT 1 FROM consultations WHERE case_id = %s)""",
+                (case_id, phone, case_id),
+            )
 
     def enregistrer_resume(self, call_id: str, resume: dict) -> None:
         with self._connexion() as connexion:
@@ -396,14 +509,14 @@ class Postgres:
                 (call_id, json.dumps(resume)),
             )
 
-    def resumes(self, transcriptions: bool = True) -> list[dict]:
+    def resumes(self, transcriptions: bool = True, limite: int | None = None) -> list[dict]:
         # Les listes n'ont pas besoin des transcriptions : on ne les lit pas pour rien.
         colonne = "data" if transcriptions else "data - 'transcript'"
         with self._connexion() as connexion:
             return [
                 data
                 for (data,) in connexion.execute(
-                    f"SELECT {colonne} FROM call_summaries ORDER BY received_at DESC"
+                    f"SELECT {colonne} FROM call_summaries ORDER BY received_at DESC LIMIT %s", (limite,)
                 )
             ]
 
@@ -456,9 +569,9 @@ class Postgres:
 
     def modifier_suivi(
         self, case_id: str, changements: dict, evenements: list[tuple[str, str, str]],
-        statut_attendu: str | None = None,
+        statut_attendu: str | None = None, faits: dict | None = None,
     ) -> bool:
-        """Change l'étape ou l'avocat et écrit le journal dans une seule transaction.
+        """Change l'étape, l'avocat ou les faits et écrit le journal dans une seule transaction.
 
         Avec `statut_attendu`, rien ne change si quelqu'un a modifié l'étape entre-temps
         (deux personnes sur le même dossier) : la fonction renvoie False.
@@ -466,6 +579,12 @@ class Postgres:
         colonnes = [c for c in COLONNES_SUIVI if c in changements]
         valeurs = [changements[c] for c in colonnes]
         with self._connexion() as connexion, connexion.transaction():
+            # Le dossier d'abord (verrou), puis la ligne de suivi : même ordre partout, pas
+            # d'interblocage. Un dossier effacé entre-temps : rien à changer.
+            if connexion.execute(
+                "SELECT 1 FROM intake_cases WHERE case_id = %s FOR UPDATE", (case_id,)
+            ).fetchone() is None:
+                return False
             # Verrou sur la ligne de suivi (créée au besoin) : les écritures concurrentes attendent.
             connexion.execute(
                 "INSERT INTO case_followup (case_id) VALUES (%s) ON CONFLICT DO NOTHING", (case_id,)
@@ -475,6 +594,13 @@ class Postgres:
             ).fetchone()
             if statut_attendu is not None and statut != statut_attendu:
                 return False
+            if faits:
+                # Seuls les champs changés sont fusionnés, sous le verrou : deux corrections
+                # simultanées de champs différents gardent toutes les deux leur valeur.
+                connexion.execute(
+                    "UPDATE intake_cases SET data = data || %s::jsonb WHERE case_id = %s",
+                    (json.dumps(faits), case_id),
+                )
             if colonnes:
                 # Noms de colonnes tirés d'une liste fixe, jamais de la requête : pas d'injection.
                 affectations = ", ".join(f"{c} = %s" for c in colonnes)
@@ -521,16 +647,18 @@ class Postgres:
     def rendez_vous_detailles(self) -> list[dict]:
         with self._connexion() as connexion:
             lignes = connexion.execute(
-                "SELECT slot, caller_name, phone_key, booked_at FROM consultations ORDER BY slot"
+                "SELECT slot, caller_name, phone_key, case_id, booked_at FROM consultations ORDER BY slot"
             ).fetchall()
         return [
-            {"slot": s, "caller_name": n, "phone_key": k, "booked_at": b} for s, n, k, b in lignes
+            {"slot": s, "caller_name": n, "phone_key": k, "case_id": c, "booked_at": b}
+            for s, n, k, c, b in lignes
         ]
 
-    def annuler(self, cle_tel: str) -> datetime | None:
+    def annuler(self, proprio: Proprio) -> datetime | None:
+        condition, valeurs = self._filtre(proprio)
         with self._connexion() as connexion:
             ligne = connexion.execute(
-                "DELETE FROM consultations WHERE phone_key = %s RETURNING slot", (cle_tel,)
+                f"DELETE FROM consultations WHERE {condition} RETURNING slot", valeurs
             ).fetchone()
         return ligne[0] if ligne else None
 

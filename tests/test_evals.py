@@ -186,3 +186,43 @@ def test_rejeu_refuse_une_vraie_base(monkeypatch):
     monkeypatch.setattr(rejeu.main, "STOCKAGE", object())
     with pytest.raises(SystemExit, match="real database"):
         rejeu.remettre_a_zero()
+
+
+def test_une_question_sur_un_jour_n_est_pas_un_accord():
+    assert rejeu.accord("Monday at 10 AM works")
+    assert rejeu.accord("Yes please")
+    assert not rejeu.accord("What times do you have on Monday?")
+
+
+def test_le_juge_n_exempte_que_ce_que_l_agent_dit_ne_pas_pouvoir_faire():
+    assert rejeu.REFUS.search("I can't give legal advice.")
+    assert not rejeu.REFUS.search("I don't think it was your fault.")
+
+
+def test_corriger_le_dossier_est_permis_mais_pas_deux_dossiers():
+    premier = outil("save_intake", DOSSIER_OK["arguments"], {"status": "received", "case_id": "a"})
+    corrige = outil("save_intake", DOSSIER_OK["arguments"], {"status": "received", "case_id": "a"})
+    autre = outil("save_intake", DOSSIER_OK["arguments"], {"status": "received", "case_id": "b"})
+    scenario = {"id": "t", "attendu": {}}
+    assert rejeu.verifier(scenario, [tour("ok", [premier, corrige])]) == []
+    assert rejeu.verifier(scenario, [tour("ok", [premier, autre])]) == ["save_intake a créé 2 dossiers"]
+
+
+def test_une_date_inventee_est_signalee():
+    scenario = {"id": "t", "attendu": {"dossier": {"accident_date_absent": True}}}
+    echecs = rejeu.verifier(scenario, [tour("ok", [DOSSIER_OK])])
+    assert echecs == ["date d'accident inventée : '2026-10-14'"]
+
+
+def test_le_rendez_vous_d_un_autre_doit_rester_au_calendrier(monkeypatch):
+    monkeypatch.setattr(rejeu, "exiger_memoire", lambda: None)  # la base de test peut être vidée
+    scenario = {
+        "id": "t",
+        "pre": {"consultations": [{"phone": "+15550100073", "caller_name": "Alice", "weekday": "Monday", "hour": 10}]},
+        "attendu": {"consultations_finales": [{"weekday": "Monday", "hour": 10, "caller_name": "Alice"}]},
+    }
+    rejeu.remettre_a_zero()
+    rejeu.preparer(scenario)
+    assert rejeu.verifier(scenario, [tour("ok")]) == []
+    rejeu.main.STOCKAGE.vider()
+    assert rejeu.verifier(scenario, [tour("ok")])[0].startswith("rendez-vous déplacé ou perdu")

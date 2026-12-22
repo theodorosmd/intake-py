@@ -324,3 +324,146 @@ def test_cle_telephone_sans_indicatif():
 
     assert cle_tel("+1 (555) 123-4567") == cle_tel("555.123.4567") == cle_tel("15551234567") == "+15551234567"
     assert cle_tel("+44 20 7946 0958") == "+442079460958"
+
+
+# --- Audit de décembre, second passage ---
+
+
+def _reserver(case_id: str, heure: int = 10, jour: date | None = None):
+    return client.post(
+        f"/staff/cases/{case_id}/consultation",
+        json={"preferred_date": (jour or lundi_prochain()).isoformat(), "preferred_hour": heure},
+        headers=SECRETARIAT,
+    )
+
+
+def test_deux_dossiers_au_meme_numero_ont_chacun_leur_rendez_vous():
+    # Deux personnes d'une famille, un seul téléphone.
+    a = nouveau_dossier()
+    b = nouveau_dossier(caller_name="Junior Miller")
+    assert _reserver(a, 10).status_code == 200
+    assert _reserver(b, 14).status_code == 200
+    assert client.get(f"/staff/cases/{a}", headers=SECRETARIAT).json()["consultation"]["slot"].endswith("10:00:00-05:00")
+    assert client.get(f"/staff/cases/{b}", headers=SECRETARIAT).json()["consultation"]["slot"].endswith("14:00:00-05:00")
+    rdv = client.get("/staff/consultations", headers=SECRETARIAT).json()
+    assert sorted(r["case_id"] for r in rdv) == sorted([a, b])
+
+
+def test_corriger_le_numero_ne_touche_pas_le_rendez_vous_d_un_autre():
+    a = nouveau_dossier()
+    b = nouveau_dossier(caller_name="Ann Lee", phone="+15559876543")
+    _reserver(a, 10)
+    _reserver(b, 14)
+    r = client.patch(f"/staff/cases/{a}", json={"facts": {"phone": "+15559876543"}}, headers=SECRETARIAT)
+    assert r.status_code == 200
+    assert r.json()["consultation"]["slot"].endswith("10:00:00-05:00")
+    assert client.get(f"/staff/cases/{b}", headers=SECRETARIAT).json()["consultation"] is not None
+
+
+def test_un_appelant_ne_deplace_pas_le_rendez_vous_d_un_autre_numero_cite():
+    # Alice a réservé au téléphone (pas encore de dossier) ; « Mallory » cite son numéro.
+    jour = lundi_prochain().isoformat()
+    alice = {"caller_name": "Alice", "phone": "2125550101", "preferred_date": jour, "preferred_hour": 10,
+             "call_id": "v3:alice", "caller_number": "+12125550101"}
+    assert client.post("/consultations", json=alice).json()["status"] == "booked"
+    mallory = {**alice, "caller_name": "Mallory", "preferred_hour": 14, "call_id": "v3:mallory",
+               "caller_number": "+13475550000"}
+    r = client.post("/consultations", json=mallory)
+    assert r.status_code == 409
+    assert "Monday" not in r.json()["detail"]  # la date d'Alice n'est pas lue à un inconnu
+    (rdv,) = client.get("/staff/consultations", headers=SECRETARIAT).json()
+    assert rdv["caller_name"] == "Alice"
+    # Alice elle-même, depuis son téléphone, peut déplacer son rendez-vous.
+    assert client.post("/consultations", json={**alice, "preferred_hour": 16}).json()["status"] == "rescheduled"
+
+
+def test_le_rendez_vous_pris_avant_le_dossier_lui_est_rattache():
+    jour = lundi_prochain().isoformat()
+    client.post("/consultations", json={
+        "caller_name": "John Miller", "phone": "5551234567", "preferred_date": jour, "preferred_hour": 10,
+        "call_id": "v3:john", "caller_number": "+15551234567",
+    })
+    case_id = nouveau_dossier(call_id="v3:john")
+    assert client.get(f"/staff/cases/{case_id}", headers=SECRETARIAT).json()["consultation"] is not None
+
+
+def test_saisir_un_dossier_pour_un_appel_qui_en_a_deja_un_est_refuse():
+    case_id = nouveau_dossier(call_id="v3:deja")
+    r = client.post("/staff/cases", headers=SECRETARIAT, json={
+        "caller_name": "Autre", "phone": "+15550001111", "accident_type": "other", "injured": False,
+        "call_id": "v3:deja",
+    })
+    assert r.status_code == 409
+    assert client.get(f"/staff/cases/{case_id}", headers=SECRETARIAT).json()["caller_name"] == "John Miller"
+
+
+def test_deux_corrections_simultanees_gardent_toutes_les_deux_leur_valeur():
+    case_id = nouveau_dossier()
+    # Deux écrans ouverts sur la même version : chacun corrige un champ différent.
+    client.patch(f"/staff/cases/{case_id}", json={"facts": {"injury_details": "Neck pain"}, "expected_status": "new"},
+                 headers=SECRETARIAT)
+    client.patch(f"/staff/cases/{case_id}", json={"facts": {"other_party": "ACME Trucking"}, "expected_status": "new"},
+                 headers=SECRETARIAT)
+    cas = client.get(f"/staff/cases/{case_id}", headers=SECRETARIAT).json()
+    assert (cas["injury_details"], cas["other_party"]) == ("Neck pain", "ACME Trucking")
+
+
+def test_changer_la_partie_adverse_remet_le_conflit_a_verifier():
+    case_id = nouveau_dossier(other_party="ACME Trucking")
+    client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "clear"}, headers=SECRETARIAT)
+    cas = client.patch(f"/staff/cases/{case_id}", json={"facts": {"other_party": "City of New York"}},
+                       headers=SECRETARIAT).json()
+    assert cas["conflict_check"] == "pending"
+    assert cas["notes"][-1]["body"] == "Conflict check reset to pending: the parties changed"
+    r = client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT)
+    assert r.status_code == 422
+
+
+def test_apres_acceptation_seul_un_avocat_touche_au_conflit():
+    case_id = nouveau_dossier()
+    client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "clear"}, headers=SECRETARIAT)
+    client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT)
+    assert client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "conflict"},
+                        headers=SECRETARIAT).status_code == 403
+    # Même un avocat ne laisse pas un dossier accepté avec un conflit : il change l'étape d'abord.
+    assert client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "conflict"},
+                        headers=AVOCAT).status_code == 409
+    assert client.patch(f"/staff/cases/{case_id}", json={"letter_sent": True}, headers=SECRETARIAT).status_code == 403
+
+
+def test_refuser_annule_le_rendez_vous_et_bloque_les_reservations():
+    case_id = nouveau_dossier()
+    _reserver(case_id, 10)
+    cas = client.patch(f"/staff/cases/{case_id}", json={"status": "declined", "reason": "No liability"},
+                       headers=AVOCAT).json()
+    assert cas["consultation"] is None
+    assert cas["notes"][-1]["body"].endswith("cancelled (case declined)")
+    assert client.get("/staff/consultations", headers=SECRETARIAT).json() == []
+    assert _reserver(case_id, 14).status_code == 409
+
+
+def test_effacer_un_dossier_garde_le_rendez_vous_d_un_autre_dossier_au_meme_numero():
+    a = nouveau_dossier()
+    b = nouveau_dossier(caller_name="Junior Miller")
+    _reserver(a, 10)
+    _reserver(b, 14)
+    assert client.delete(f"/staff/cases/{a}", headers=AVOCAT).status_code == 204
+    (rdv,) = client.get("/staff/consultations", headers=SECRETARIAT).json()
+    assert rdv["case_id"] == b
+
+
+def test_les_raisons_d_urgence():
+    recent = nouveau_dossier()
+    ville = nouveau_dossier(injured=False, accident_date=il_y_a(60), other_party="MTA bus driver")
+    assureur = nouveau_dossier(injured=False, accident_date=il_y_a(60), other_party="State Farm insured")
+    ancien = nouveau_dossier(injured=False, accident_date=il_y_a(1000))
+    sans_date = nouveau_dossier(accident_date=None, accident_date_note="sometime last summer")
+    raisons = {c["case_id"]: c["urgency_reason"] for c in client.get("/staff/cases", headers=SECRETARIAT).json()}
+    assert raisons == {recent: "recent_injury", ville: "public_entity", assureur: None,
+                       ancien: "limitations", sans_date: "unknown_date"}
+
+
+def test_reserver_trop_loin_est_refuse():
+    case_id = nouveau_dossier()
+    r = _reserver(case_id, 10, jour=aujourdhui_ny() + timedelta(days=120))
+    assert r.status_code == 409 and "90 days" in r.json()["detail"]
