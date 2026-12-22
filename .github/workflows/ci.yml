@@ -41,7 +41,13 @@ jobs:
       - run: pip install -r requirements.txt -r requirements-graphe.txt pytest ruff
       - run: python -m ruff check .
       # PYSEC-2026-4240 (langgraph-sdk) : décorateurs d'autorisation du serveur LangGraph, inutilisés ici ; voir dossiers/graphe/COMPARAISON.md
-      - run: pip install pip-audit && pip-audit -r requirements.txt -r requirements-graphe.txt --ignore-vuln PYSEC-2026-4240   # dépendances connues pour une faille
+      # PYSEC-2026-4403 à 4406 (orjson 3.13.0, sans version corrigée au 22 déc. 2026) : orjson ne vient que de
+      # requirements-graphe.txt (optionnel), absent de l'image de la passerelle. À retirer dès qu'orjson publie le correctif.
+      - run: >-
+          pip install pip-audit && pip-audit -r requirements.txt -r requirements-graphe.txt
+          --ignore-vuln PYSEC-2026-4240
+          --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
       - run: python -m pytest -q
 
   image:
