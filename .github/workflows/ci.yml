@@ -38,16 +38,22 @@ jobs:
           python-version: "3.14"
           cache: pip
           cache-dependency-path: requirements*.txt
-      - run: pip install -r requirements.txt -r requirements-graphe.txt pytest ruff
+      - run: pip install -r requirements.txt -r requirements-graphe.txt -r requirements-dev.txt
       - run: python -m ruff check .
       # PYSEC-2026-4240 (langgraph-sdk) : décorateurs d'autorisation du serveur LangGraph, inutilisés ici ; voir dossiers/graphe/COMPARAISON.md
       # PYSEC-2026-4403 à 4406 (orjson 3.13.0, sans version corrigée au 22 déc. 2026) : orjson ne vient que de
       # requirements-graphe.txt (optionnel), absent de l'image de la passerelle. À retirer dès qu'orjson publie le correctif.
+      - run: pip install pip-audit
+      # Ce qui part dans l'image : aucune exception.
+      - run: pip-audit -r requirements.txt
       - run: >-
-          pip install pip-audit && pip-audit -r requirements.txt -r requirements-graphe.txt
+          pip-audit -r requirements.txt -r requirements-graphe.txt -r requirements-dev.txt
           --ignore-vuln PYSEC-2026-4240
           --ignore-vuln PYSEC-2026-4403 --ignore-vuln PYSEC-2026-4404
           --ignore-vuln PYSEC-2026-4405 --ignore-vuln PYSEC-2026-4406
+          --ignore-vuln CVE-2026-137940
+      # CVE-2026-137940 (Pillow 13.0.0, sans version corrigée au 22 déc. 2026) : Pillow ne vient que de
+      # reportlab (requirements-dev.txt), qui dessine les PDF fictifs des tests sans lire aucune image.
       - run: python -m pytest -q
 
   image:

@@ -1,4 +1,4 @@
-# Versions épinglées : celles testées en local et au rejeu (50 scénarios).
+# Versions épinglées : celles testées en local et au rejeu. Ce fichier est exactement ce qui part dans l'image.
 # Une image reconstruite plus tard doit donner le même comportement.
 fastapi[standard]==0.143.3
 tzdata
@@ -11,4 +11,3 @@ mcp==2.3.0
 psycopg[binary]==3.3.6
 psycopg-pool==3.3.3
 pypdf==6.21.4
-reportlab==5.0.1
