@@ -5,7 +5,9 @@ import pytest
 from fastapi.testclient import TestClient
 from mcp import Client
 
+import calendrier
 import main
+from main import aujourdhui_ny
 
 JETON = "jeton-de-test"
 ENTETES = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -18,8 +20,8 @@ def donnees_vides(monkeypatch):
 
 
 def lundi_prochain() -> date:
-    jour = date.today() + timedelta(days=7)
-    while jour.weekday() != 0:
+    jour = aujourdhui_ny() + timedelta(days=7)
+    while jour.weekday() != 0 or not calendrier.ouvre(jour):
         jour += timedelta(days=1)
     return jour
 
@@ -53,14 +55,14 @@ def test_les_dossiers_du_telephone_sont_lisibles_et_filtrables():
     main.STOCKAGE.enregistrer_dossier("a1", {
         "caller_name": "John Miller",
         "phone": "+15551234567",
-        "accident_date": date.today().isoformat(),
+        "accident_date": aujourdhui_ny().isoformat(),
         "accident_type": "car",
         "injured": True,
     })
     main.STOCKAGE.enregistrer_dossier("b2", {
         "caller_name": "Ann Lee",
         "phone": "+15559876543",
-        "accident_date": (date.today() - timedelta(days=60)).isoformat(),
+        "accident_date": (aujourdhui_ny() - timedelta(days=60)).isoformat(),
         "accident_type": "work",
         "injured": False,
     })

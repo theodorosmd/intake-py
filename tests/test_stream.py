@@ -43,14 +43,15 @@ def test_decodage_ulaw():
 def test_appel_entrant_est_decroche(monkeypatch):
     decroches = []
 
-    async def faux_repondre(call_control_id):
-        decroches.append(call_control_id)
+    async def faux_repondre(call_control_id, appelant=""):
+        decroches.append((call_control_id, appelant))
 
     monkeypatch.setattr(telnyx_stream, "repondre", faux_repondre)
     entrant = {
         "data": {
             "event_type": "call.initiated",
-            "payload": {"call_control_id": "v3:abc", "direction": "incoming"},
+            "id": "evt-1",
+            "payload": {"call_control_id": "v3:abc", "direction": "incoming", "from": "+15551234567"},
         }
     }
     raccroche = {
@@ -58,7 +59,30 @@ def test_appel_entrant_est_decroche(monkeypatch):
     }
     assert client.post("/telnyx/voice", json=entrant).status_code == 200
     assert client.post("/telnyx/voice", json=raccroche).status_code == 200
-    assert decroches == ["v3:abc"]
+    assert client.post("/telnyx/voice", json=entrant).status_code == 200  # rejeu : ignoré
+    assert decroches == [("v3:abc", "+15551234567")]
+
+
+def test_le_flux_audio_sans_signature_est_refuse(monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
+    for url in ("/telnyx/media", "/telnyx/media?call=v3:abc&from=&sig=faux"):
+        try:
+            with client.websocket_connect(url) as ws:
+                ws.receive_json()
+            raise AssertionError("connexion acceptee")
+        except WebSocketDisconnect as fermeture:
+            assert fermeture.code == 1008
+
+
+def test_l_url_du_flux_est_signee_pour_cet_appel(monkeypatch):
+    monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
+    monkeypatch.setenv("PUBLIC_HOST", "gateway.example")
+    url = telnyx_stream.url_flux("v3:abc", "+15551234567")
+    assert url.startswith("wss://gateway.example/telnyx/media?call=v3%3Aabc")
+    assert telnyx_stream.signature_flux("v3:abc", "+15551234567") in url
+    assert telnyx_stream.signature_flux("v3:autre", "+15551234567") not in url
 
 
 def test_seules_les_phrases_definitives_sont_gardees():
@@ -116,6 +140,9 @@ def test_pas_de_tour_si_l_appelant_continue(monkeypatch):
 
 def test_appel_complet_salutation_puis_reponse(monkeypatch, tmp_path):
     monkeypatch.setattr(telnyx_stream, "ENREGISTREMENTS", tmp_path)
+    monkeypatch.setenv("TELNYX_API_KEY", "cle-test")
+    monkeypatch.setenv("ENREGISTRER_AUDIO", "1")
+    signature = telnyx_stream.signature_flux("v3:abc", "+15551234567")
     stt = FauxSTT([{"transcript": "Hello", "is_final": True, "speech_final": True}])
 
     async def faux_ouvrir_stt():
@@ -132,7 +159,7 @@ def test_appel_complet_salutation_puis_reponse(monkeypatch, tmp_path):
     monkeypatch.setattr(agent_vocal, "phrases_llm", faux_llm)
     monkeypatch.setattr(agent_vocal, "synthese_vocale", fausse_voix)
     paquet = base64.b64encode(bytes([0xFF] * 160)).decode()  # 20 ms de silence
-    with client.websocket_connect("/telnyx/media") as ws:
+    with client.websocket_connect(f"/telnyx/media?call=v3:abc&from=%2B15551234567&sig={signature}") as ws:
         ws.send_json({"event": "connected", "version": "1.0.0"})
         ws.send_json(
             {
@@ -216,7 +243,12 @@ def test_un_worker_en_panne_ne_casse_pas_la_fin_de_l_appel(monkeypatch):
 
     FauxClientHttp.envoye, FauxClientHttp.erreur = [], httpx.ConnectError("down")
     monkeypatch.setattr(telnyx_stream.httpx, "AsyncClient", FauxClientHttp)
+    monkeypatch.setattr(telnyx_stream, "PAUSES_RESUME", (0, 0))
+    telnyx_stream.STOCKAGE.vider()
     asyncio.run(telnyx_stream.resumer_appel("v3:abc", "hello"))  # ne doit pas lever
+    # La transcription n'est pas perdue : le cabinet la voit, marquée « failed ».
+    (resume,) = telnyx_stream.STOCKAGE.resumes()
+    assert (resume["transcript"], resume["status"]) == ("hello", "failed")
 
 
 def test_la_transcription_est_gardee_avec_le_resume(monkeypatch):
@@ -226,3 +258,4 @@ def test_la_transcription_est_gardee_avec_le_resume(monkeypatch):
     asyncio.run(telnyx_stream.resumer_appel("v3:xyz", "I slipped at the store"))
     (resume,) = telnyx_stream.STOCKAGE.resumes()
     assert resume["transcript"] == "I slipped at the store"
+    assert (resume["status"], resume["method"]) == ("done", "llm")

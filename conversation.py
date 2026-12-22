@@ -48,6 +48,13 @@ class Conversation:
         except Exception:
             logger.exception("Salutation impossible")
 
+    async def dire(self, texte: str, nom: str) -> None:
+        """Dit une phrase fixe (repli, panne). Une erreur ici n'a plus de recours : on la note."""
+        try:
+            await self.envoyer_voix(await agent_vocal.synthese_vocale(texte), nom, texte)
+        except Exception:
+            logger.exception("Phrase de repli impossible")
+
     async def envoyer_voix(self, audio: bytes, nom: str, texte: str = "") -> None:
         """Envoie le mp3, puis une marque : Telnyx la renvoie quand le son est fini."""
         if not self.marques:  # rien ne jouait : un nouveau son démarre
@@ -88,10 +95,10 @@ class Conversation:
             return
         if self.parle:  # l'agent parle : on se méfie de l'écho de son propre son
             if time.monotonic() - self.debut_son < DELAI_GRACE:
-                logger.info("Interruption ignoree (debut du son) : %s", texte)
+                logger.debug("Interruption ignoree (debut du son) : %s", texte)
                 return
             if self.est_echo(texte):
-                logger.info("Interruption ignoree (echo de l'agent) : %s", texte)
+                logger.debug("Interruption ignoree (echo de l'agent) : %s", texte)
                 return
         await self.interrompre()
 
@@ -134,7 +141,7 @@ class Conversation:
                     self.historique.append({"role": "assistant", "content": ""})
                 dites.append(phrase)
                 self.historique[-1]["content"] = " ".join(dites)
-                logger.info("AGENT : %s", phrase)
+                logger.debug("AGENT : %s", phrase)
                 await self.envoyer_voix(
                     audio, f"tour-{len(self.mesures) + 1}-{len(dites)}", phrase
                 )
@@ -145,6 +152,8 @@ class Conversation:
             raise
         except Exception:
             logger.exception("Le tour a echoue, l'agent continue")
+            if not dites:  # rien n'a été dit : l'appelant ne doit pas rester dans le silence
+                await self.dire(agent_vocal.REPLI, "repli")
         finally:
             self.noter_faits(texte, consommees, dites, faits)
 

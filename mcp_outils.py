@@ -80,8 +80,10 @@ def creer_serveur(
 
     @serveur.tool(annotations=LECTURE)
     def list_call_summaries() -> list[dict]:
-        """List the post-call summaries (injured, accident type), most recent first."""
-        return stockage.resumes()
+        """List the post-call summaries (injured, accident type), most recent first.
+
+        Transcripts are left out: they hold medical details and stay in the firm's dashboard."""
+        return stockage.resumes(transcriptions=False)
 
     @serveur.tool(annotations=LECTURE)
     def list_consultations() -> list[RendezVous]:
@@ -100,9 +102,10 @@ def creer_serveur(
     def book_consultation(
         caller_name: str, phone: str, preferred_date: date, preferred_hour: int | None = None
     ) -> Reservation:
-        """Book the first free consultation slot on or after a date.
-
-        A caller (same phone number) who already has a slot is moved to the new one.
+        """Book a consultation at 10, 14 or 16 (New York time) on a weekday that is not a federal
+        holiday. With an hour, exactly that slot or an error listing the nearest free slots;
+        without, the first free slot of that day. A caller (same phone number) who already has
+        a slot is moved to the new one; asking again for the same slot changes nothing.
         """
         return Reservation(**reserver(caller_name, phone, preferred_date, preferred_hour))
 
@@ -149,9 +152,9 @@ class PointAccesMCP:
         attendu = os.environ.get("MCP_TOKEN", "")
         recu = dict(scope["headers"]).get(b"authorization", b"")
         if not attendu or self.app is None:
-            await JSONResponse({"detail": "MCP désactivé"}, 503)(scope, receive, send)
+            await JSONResponse({"detail": "MCP disabled"}, 503)(scope, receive, send)
             return
         if not hmac.compare_digest(recu, f"Bearer {attendu}".encode()):
-            await JSONResponse({"detail": "Jeton invalide"}, 401)(scope, receive, send)
+            await JSONResponse({"detail": "Invalid token"}, 401)(scope, receive, send)
             return
         await self.app(scope, receive, send)

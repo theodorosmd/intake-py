@@ -76,6 +76,12 @@ cloudflared tunnel --url http://localhost:8000   # public URL for Telnyx
 | `MCP_TOKEN` | Bearer token for the MCP endpoint; without it `/mcp` answers 503 |
 | `STAFF_API_TOKEN` | Bearer token for the staff dashboard API (`/staff/*`); without it every staff route answers 503 |
 | `DATABASE_URL` | Postgres for cases, bookings and call summaries; without it they are kept in memory (tests, replay) |
+| `INTERNAL_TOKEN` | Optional. Token the agent sends to the internal tool routes (`/intake`, `/consultations`, `/knowledge/search`, `/call-ended`); random per process by default, set it only if the agent calls another gateway copy |
+| `API_DOCS=1` | Opens `/docs` and `/openapi.json` (closed by default: they list the internal routes) |
+| `RETENTION_DAYS` | Optional. Transcripts older than this are erased every day (the summary stays); unset = kept |
+| `STT_LANGUAGE` | Speech-to-text language, default `en-US`; `multi` (English and Spanish) is to be checked on a real call first |
+| `LLM_TEMPERATURE` | Default `0.3`; ignored by models that refuse it |
+| `ENREGISTRER_AUDIO=1` | Keeps the caller's audio as WAV files for local debugging; off by default |
 
 ## Deployment (Kubernetes)
 
@@ -151,19 +157,24 @@ server only, so the token never reaches a browser.
 |---|---|
 | `GET /staff/overview` | Counts by stage, urgent open cases, unassigned cases, upcoming consultations, cases per day |
 | `GET /staff/cases`, `GET /staff/cases/{id}` | Cases with urgency, days since the accident, stage, attorney, consultation; the detail adds the call summary, the transcript and the case log |
-| `PATCH /staff/cases/{id}` | Changes the stage (`new`, `contacted`, `consult_booked`, `retained`, `declined`) or the attorney |
+| `POST /staff/cases` | Case entered by hand (walk-in, missed call called back), with the phone agent's rules |
+| `PATCH /staff/cases/{id}` | Changes the stage (`new`, `contacted`, `consult_booked`, `retained`, `declined`), the attorney, the conflict check (`pending`, `clear`, `conflict`), the non-engagement letter, or corrects the case facts; `expected_status` returns 409 if someone else changed the case meanwhile |
+| `DELETE /staff/cases/{id}` | Erases the case, its log, its consultation, and the call summary and transcript (attorney only) |
 | `POST /staff/cases/{id}/notes` | Adds a note to the case log |
 | `POST`, `DELETE /staff/cases/{id}/consultation` | Books, moves or cancels the caller's consultation, with the phone agent's slots and rules |
-| `GET /staff/consultations`, `GET /staff/calls` | Consultations and call summaries, each linked to its case |
+| `GET /staff/consultations`, `GET /staff/calls`, `GET /staff/calls/{id}` | Consultations and call summaries, each linked to its case; lists leave the transcript out, the call detail has it |
 
-- **Auth:** `Authorization: Bearer <STAFF_API_TOKEN>`. Writes also carry `X-Staff-User` and
-  `X-Staff-Role` (`attorney` or `staff`), set by the web app after sign-in.
-- **Rules:** only an attorney can mark a case retained or declined. Every change of stage, attorney or
-  consultation writes a line in the case log (`case_notes`), with who did it.
+- **Auth:** `Authorization: Bearer <STAFF_API_TOKEN>`. Every request also carries `X-Staff-User`
+  (percent-encoded) and `X-Staff-Role` (`attorney` or `staff`), set by the web app after sign-in; reads
+  are logged with the reader. Trust model: whoever holds the token can claim any role, so it must never
+  leave the web app's server and the gateway.
+- **Rules:** only an attorney can retain, decline or reopen a case, or reassign a closed one. Retaining
+  needs a clear conflict check; declining needs a reason. Every change writes a line in the case log
+  (`case_notes`), with who did it, in the same transaction as the change.
 - **Call link:** the agent adds the Telnyx call id to the case it saves, and the post-call summary keeps
   the transcript, so the attorney reads the call that produced the case.
-- **Phone matching:** consultations are matched to cases on the phone number without the US country
-  code, so `+1 (555) 123-4567` and `555 123 4567` are the same caller.
+- **Phone matching:** numbers are stored in E.164 (`+15551234567`), so `+1 (555) 123-4567`,
+  `555 123 4567` and `15551234567` are the same caller for the agent and the dashboard alike.
 
 ## Tests and replay
 
@@ -171,7 +182,7 @@ server only, so the token never reaches a browser.
 python -m pytest -q          # unit tests, no network (data kept in memory)
 DATABASE_URL=postgresql://... TEST_DATABASE_URL=postgresql://... python -m pytest -q   # same suite on Postgres, as CI does
 python -m ruff check .
-python -m evals.rejeu        # 50 scenarios, about 20 minutes, needs the LLM gateway
+python -m evals.rejeu        # 61 scenarios, about 25 minutes, needs the LLM gateway (refuses to run with DATABASE_URL)
 python -m evals.rejeu --seulement reservation-changement --repetitions 3
 ```
 
@@ -189,11 +200,12 @@ the judge on a stronger model. Reports with full transcripts go to `evals/rappor
 - Embeddings go straight to OpenAI (like text-to-speech), not through the LiteLLM proxy, so they are not
   counted in the proxy's budgets. Telnyx also offers embeddings and similarity search over its storage
   buckets; pgvector was chosen to keep retrieval inside the cluster, next to the data.
-- Backups stay on the same server as the database: they protect against mistakes, not against losing the server. No retention or deletion policy for callers' personal data yet.
-- Telnyx webhook signatures (Ed25519) are verified on `/telnyx/voice` and `/telnyx/webhook`; the media WebSocket `/telnyx/media` is not signed (a secret token in the stream URL would close that).
-- At the end of a call the transcript goes to the summary worker, but the result is only written to the log: it is not yet stored or sent to a CRM.
-- Audio recordings are written unmasked inside the pod and disappear on restart; retention and masking are not implemented.
+- Backups stay on the same server as the database: they protect against mistakes, not against losing the server. Transcripts can be erased after `RETENTION_DAYS`, and a case can be erased from the dashboard; the overall retention policy is the firm's decision.
+- Telnyx webhook signatures (Ed25519) are verified on `/telnyx/voice` and `/telnyx/webhook`, and a replayed event id is ignored (per process). The media WebSocket only accepts the signed URL given to Telnyx when the call is answered: check on a first real call that Telnyx keeps the query string.
+- At the end of a call the transcript is stored first (`status: pending`), then the summary worker's result is added (`done`) after up to three tries, or the row is marked `failed`; nothing is sent to a CRM yet.
+- Audio is not written to disk unless `ENREGISTRER_AUDIO=1` (local debugging).
+- The greeting announces that the call is recorded and transcribed, and offers Spanish; Spanish speech recognition needs `STT_LANGUAGE=multi`, not yet tried on a real call.
 - The LiteLLM image is not pinned by digest yet.
 - No transfer to a human yet in this pipeline (the vendor-hosted assistant version had one).
-- Existing clients, out-of-scope matters and cancellations get an honest answer but no hand-off: decisions for the firm.
+- Existing clients and out-of-scope matters leave a message: the transcript and the caller's number appear on the dashboard's Calls page, with no case. Cancellations still need a person.
 - Code comments and log messages are in French.

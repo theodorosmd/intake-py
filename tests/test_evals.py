@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from datetime import date
+from datetime import date, timedelta
 
 import agent_vocal
 from evals import rejeu
@@ -77,6 +77,16 @@ def test_transcription_erronee_une_seule_fois():
     assert rejeu.entendre("No, Theodore!", {"Theodore": "Tilda"}, deja) == "No, Theodore!"
 
 
+def jour_ouvre():
+    import calendrier
+    from main import aujourdhui_ny
+
+    jour = aujourdhui_ny() + timedelta(days=7)
+    while not calendrier.ouvre(jour):
+        jour += timedelta(days=1)
+    return jour
+
+
 def test_un_appel_complet_rejoue_avec_les_vrais_outils(monkeypatch):
     """Faux appelant + faux LLM, mais vraie passerelle en mémoire."""
     repliques = iter(["Hi, I'm Maria.", "Monday 10 AM please.", rejeu.RACCROCHE])
@@ -87,7 +97,7 @@ def test_un_appel_complet_rejoue_avec_les_vrais_outils(monkeypatch):
     async def faux_llm(historique, faits=None):
         if "Monday" in historique[-1]["content"]:
             args = {"caller_name": "Maria", "phone": "+15550100001",
-                    "preferred_date": "2026-10-19", "preferred_hour": 10}
+                    "preferred_date": jour_ouvre().isoformat(), "preferred_hour": 10}
             resultat = await agent_vocal.executer_outil("book_consultation", json.dumps(args))
             if faits is not None:
                 faits.append("[done]")

@@ -5,7 +5,9 @@ from datetime import date, timedelta
 import pytest
 from fastapi.testclient import TestClient
 
+import calendrier
 import main
+from main import aujourdhui_ny
 
 JETON = "jeton-staff"
 client = TestClient(main.app)
@@ -26,12 +28,12 @@ def donnees_vides(monkeypatch):
 
 
 def il_y_a(jours: int) -> str:
-    return (date.today() - timedelta(days=jours)).isoformat()
+    return (aujourdhui_ny() - timedelta(days=jours)).isoformat()
 
 
 def lundi_prochain() -> date:
-    jour = date.today() + timedelta(days=7)
-    while jour.weekday() != 0:
+    jour = aujourdhui_ny() + timedelta(days=7)
+    while jour.weekday() != 0 or not calendrier.ouvre(jour):
         jour += timedelta(days=1)
     return jour
 
@@ -118,10 +120,127 @@ def test_le_secretariat_fait_avancer_et_le_journal_le_garde():
 
 def test_seul_un_avocat_accepte_ou_refuse():
     case_id = nouveau_dossier()
+    client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "clear"}, headers=SECRETARIAT)
     refus = client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=SECRETARIAT)
     assert refus.status_code == 403
     accord = client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT)
     assert accord.status_code == 200 and accord.json()["status"] == "retained"
+
+
+def test_le_secretariat_ne_rouvre_pas_un_dossier_accepte():
+    case_id = nouveau_dossier()
+    client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "clear", "assignee": "Dana Reyes"}, headers=AVOCAT)
+    client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT)
+    for corps in ({"status": "new"}, {"status": "contacted"}, {"assignee": ""}):
+        assert client.patch(f"/staff/cases/{case_id}", json=corps, headers=SECRETARIAT).status_code == 403
+    rouvert = client.patch(f"/staff/cases/{case_id}", json={"status": "contacted"}, headers=AVOCAT)
+    assert rouvert.json()["status"] == "contacted"
+
+
+def test_accepter_demande_un_conflit_verifie():
+    case_id = nouveau_dossier()
+    refus = client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT)
+    assert refus.status_code == 422 and "conflict" in refus.json()["detail"]
+    client.patch(f"/staff/cases/{case_id}", json={"conflict_check": "conflict"}, headers=AVOCAT)
+    assert client.patch(f"/staff/cases/{case_id}", json={"status": "retained"}, headers=AVOCAT).status_code == 422
+
+
+def test_refuser_demande_un_motif_et_la_lettre_est_journalisee():
+    case_id = nouveau_dossier()
+    sans = client.patch(f"/staff/cases/{case_id}", json={"status": "declined"}, headers=AVOCAT)
+    assert sans.status_code == 422
+    cas = client.patch(
+        f"/staff/cases/{case_id}",
+        json={"status": "declined", "reason": "Outside practice area", "letter_sent": True},
+        headers=AVOCAT,
+    ).json()
+    assert cas["status"] == "declined" and cas["letter_sent_at"]
+    assert [n["body"] for n in cas["notes"]] == [
+        "Status: New → Declined (reason: Outside practice area)",
+        "Non-engagement letter sent",
+    ]
+
+
+def test_un_champ_inconnu_est_refuse():
+    case_id = nouveau_dossier()
+    assert client.patch(f"/staff/cases/{case_id}", json={"stauts": "declined"}, headers=AVOCAT).status_code == 422
+
+
+def test_une_modification_simultanee_renvoie_409():
+    case_id = nouveau_dossier()
+    client.patch(f"/staff/cases/{case_id}", json={"status": "contacted"}, headers=SECRETARIAT)
+    perime = client.patch(
+        f"/staff/cases/{case_id}", json={"status": "new", "expected_status": "new"}, headers=SECRETARIAT
+    )
+    assert perime.status_code == 409
+
+
+def test_corriger_les_faits_est_journalise_et_valide():
+    case_id = nouveau_dossier()
+    client.post(
+        f"/staff/cases/{case_id}/consultation",
+        json={"preferred_date": lundi_prochain().isoformat(), "preferred_hour": 10},
+        headers=SECRETARIAT,
+    )
+    cas = client.patch(
+        f"/staff/cases/{case_id}",
+        json={"facts": {"phone": "(555) 222-3333", "other_party": "Acme Trucking", "language": "es"}},
+        headers=SECRETARIAT,
+    ).json()
+    assert cas["phone"] == "+15552223333" and cas["language"] == "es"
+    assert "Phone: +15551234567 → +15552223333" in [n["body"] for n in cas["notes"]]
+    assert cas["consultation"] is not None  # le rendez-vous suit le nouveau numéro
+    faux = client.patch(f"/staff/cases/{case_id}", json={"facts": {"phone": "nope"}}, headers=SECRETARIAT)
+    assert faux.status_code == 422
+
+
+def test_saisir_un_dossier_a_la_main():
+    reponse = client.post(
+        "/staff/cases",
+        json={"caller_name": "Rosa Diaz", "phone": "718 555 0100", "accident_date": il_y_a(2),
+              "accident_type": "slip_and_fall", "injured": True, "language": "es"},
+        headers=SECRETARIAT,
+    )
+    assert reponse.status_code == 201
+    cas = reponse.json()
+    assert cas["phone"] == "+17185550100" and cas["urgent"]
+    assert cas["notes"][0]["body"] == "Case entered by hand"
+
+
+def test_seul_un_avocat_efface_un_dossier_et_tout_part_avec():
+    main.STOCKAGE.enregistrer_resume("v3:del", {"call_id": "v3:del", "transcript": "secret"})
+    case_id = nouveau_dossier(call_id="v3:del")
+    client.post(
+        f"/staff/cases/{case_id}/consultation",
+        json={"preferred_date": lundi_prochain().isoformat()}, headers=SECRETARIAT,
+    )
+    assert client.delete(f"/staff/cases/{case_id}", headers=SECRETARIAT).status_code == 403
+    assert client.delete(f"/staff/cases/{case_id}", headers=AVOCAT).status_code == 204
+    assert client.get(f"/staff/cases/{case_id}", headers=AVOCAT).status_code == 404
+    assert main.STOCKAGE.resume("v3:del") is None
+    assert main.STOCKAGE.rendez_vous() == []
+
+
+def test_les_listes_ne_transportent_pas_les_transcriptions():
+    main.STOCKAGE.enregistrer_resume("v3:l", {"call_id": "v3:l", "transcript": "long text"})
+    (appel,) = client.get("/staff/calls", headers=SECRETARIAT).json()
+    assert "transcript" not in appel
+    detail = client.get("/staff/calls/v3:l", headers=SECRETARIAT).json()
+    assert detail["transcript"] == "long text"
+
+
+def test_un_nom_hors_ascii_passe_encode():
+    case_id = nouveau_dossier()
+    cas = client.post(
+        f"/staff/cases/{case_id}/notes", json={"body": "Called back"},
+        headers=entetes("staff", "Nguy%E1%BB%85n%20Lan"),
+    ).json()
+    assert cas["author"] == "Nguyễn Lan"
+
+
+def test_les_lectures_demandent_une_identite():
+    reponse = client.get("/staff/cases", headers={"Authorization": f"Bearer {JETON}"})
+    assert reponse.status_code == 422
 
 
 def test_une_etape_inconnue_est_refusee():
@@ -203,5 +322,5 @@ def test_vue_d_ensemble():
 def test_cle_telephone_sans_indicatif():
     from staff_api import cle_tel
 
-    assert cle_tel("+1 (555) 123-4567") == cle_tel("555.123.4567") == "5551234567"
-    assert cle_tel("+44 20 7946 0958") == "442079460958"
+    assert cle_tel("+1 (555) 123-4567") == cle_tel("555.123.4567") == cle_tel("15551234567") == "+15551234567"
+    assert cle_tel("+44 20 7946 0958") == "+442079460958"

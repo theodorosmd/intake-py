@@ -18,27 +18,48 @@ CREATE TABLE IF NOT EXISTS consultations (
     phone_key   text NOT NULL UNIQUE,
     booked_at   timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Les numéros sont désormais rangés en E.164 (« +15551234567 », voir telephone.py). Les
+-- rendez-vous pris avant gardaient « 15551234567 » ou « 5551234567 » : on les convertit,
+-- sauf si la forme E.164 existe déjà (cette ligne-là reste lisible par le tableau de bord).
+UPDATE consultations c SET phone_key = '+1' || c.phone_key
+WHERE c.phone_key ~ '^[2-9][0-9]{9}$'
+  AND NOT EXISTS (SELECT 1 FROM consultations d WHERE d.phone_key = '+1' || c.phone_key);
+UPDATE consultations c SET phone_key = '+' || c.phone_key
+WHERE c.phone_key ~ '^1[2-9][0-9]{9}$'
+  AND NOT EXISTS (SELECT 1 FROM consultations d WHERE d.phone_key = '+' || c.phone_key);
 
 -- Suivi d'un dossier par le cabinet (tableau de bord) : étape et avocat chargé.
 -- Une ligne n'existe qu'une fois le dossier touché ; sans elle, le dossier est « new ».
 CREATE TABLE IF NOT EXISTS case_followup (
     case_id    text PRIMARY KEY REFERENCES intake_cases ON DELETE CASCADE,
-    status     text NOT NULL DEFAULT 'new',   -- new | contacted | consult_booked | retained | declined
+    status     text NOT NULL DEFAULT 'new'
+               CHECK (status IN ('new', 'contacted', 'consult_booked', 'retained', 'declined')),
     assignee   text,
+    -- Vérification de conflit d'intérêts : un avocat n'accepte un dossier que « clear ».
+    conflict_check text NOT NULL DEFAULT 'pending' CHECK (conflict_check IN ('pending', 'clear', 'conflict')),
+    -- Lettre de non-représentation (dossier refusé) : protège le cabinet si la prescription court.
+    letter_sent_at timestamptz,
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+-- Colonnes ajoutées après la première version de la table (bases déjà créées).
+ALTER TABLE case_followup ADD COLUMN IF NOT EXISTS conflict_check text NOT NULL DEFAULT 'pending';
+ALTER TABLE case_followup ADD COLUMN IF NOT EXISTS letter_sent_at timestamptz;
 -- Journal d'un dossier : notes de l'équipe et changements (étape, avocat, rendez-vous).
 CREATE TABLE IF NOT EXISTS case_notes (
     note_id    bigserial PRIMARY KEY,
     case_id    text NOT NULL REFERENCES intake_cases ON DELETE CASCADE,
-    kind       text NOT NULL,                 -- note | event
+    kind       text NOT NULL CHECK (kind IN ('note', 'event')),
     author     text NOT NULL,
-    role       text NOT NULL,                 -- attorney | staff
+    role       text NOT NULL CHECK (role IN ('attorney', 'staff')),
     body       text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE INDEX IF NOT EXISTS case_notes_case ON case_notes (case_id, created_at);
+-- Retrouver le dossier d'un appel (résumé, enregistrement en double par l'agent).
+CREATE INDEX IF NOT EXISTS intake_cases_call ON intake_cases ((data->>'call_id'));
 
+-- Une ligne par appel : la transcription est écrite dès la fin de l'appel (status = pending),
+-- le résumé du summary-worker la complète ensuite (status = done, ou failed).
 CREATE TABLE IF NOT EXISTS call_summaries (
     call_id     text PRIMARY KEY,
     data        jsonb NOT NULL,

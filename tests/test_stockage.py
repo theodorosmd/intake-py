@@ -140,3 +140,29 @@ def test_rendez_vous_detailles_puis_annulation(stockage):
     assert stockage.annuler("15551234567") is None
     assert stockage.rendez_vous_detailles() == []
     assert stockage.creneaux_pris() == set()
+
+
+def test_modifier_suivi_refuse_une_etape_perimee(stockage):
+    stockage.enregistrer_dossier("a", {"caller_name": "John"})
+    assert stockage.modifier_suivi("a", {"status": "contacted"}, [("Maria", "staff", "Status")], "new")
+    assert not stockage.modifier_suivi("a", {"status": "declined"}, [("Dana", "attorney", "x")], "new")
+    ligne = stockage.dossier_suivi("a")
+    assert ligne["status"] == "contacted" and ligne["conflict_check"] == "pending"
+    assert [n["body"] for n in stockage.notes("a")] == ["Status"]
+
+
+def test_effacer_un_dossier_emporte_son_journal(stockage):
+    stockage.enregistrer_dossier("a", {"caller_name": "John", "call_id": "v3:a"})
+    stockage.ajouter_note("a", "note", "Maria", "staff", "hello")
+    assert stockage.dossier_par_appel("v3:a") == "a"
+    assert stockage.supprimer_dossier("a")
+    assert stockage.dossier_suivi("a") is None and stockage.notes("a") == []
+    assert not stockage.supprimer_dossier("a")
+
+
+def test_purger_les_transcriptions_garde_le_resume(stockage):
+    stockage.enregistrer_resume("v3:a", {"call_id": "v3:a", "transcript": "old", "injured": True})
+    assert stockage.purger_transcriptions(datetime.now(NEW_YORK) - timedelta(days=1)) == 0
+    assert stockage.purger_transcriptions(datetime.now(NEW_YORK) + timedelta(minutes=1)) == 1
+    assert stockage.resume("v3:a") == {"call_id": "v3:a", "injured": True}
+    assert stockage.resumes(transcriptions=False) == [{"call_id": "v3:a", "injured": True}]

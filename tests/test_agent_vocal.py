@@ -163,10 +163,65 @@ def test_annonce_de_reservation_sans_outil_retenue_et_corrigee(monkeypatch):
     assert envoyes[1][-1]["content"] == agent_vocal.CORRECTION_ANNONCE
 
 
-def test_les_consignes_listent_les_jours_de_semaine():
-    texte = agent_vocal.consignes()
-    for jour in ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday"):
-        assert jour in texte
+def test_les_consignes_listent_les_jours_d_ouverture():
+    jours = agent_vocal.jours_ouvres()
+    assert jours in agent_vocal.consignes()
+    assert len(jours.split(", ")) == 7
+    assert "Saturday" not in jours and "Sunday" not in jours
+    assert "December 25" not in jours  # jour férié
+
+
+def test_un_autre_outil_ne_leve_pas_le_garde_fou(monkeypatch):
+    """save_intake réussi puis « I've booked you » : l'annonce reste fausse, elle est retenue."""
+    monkeypatch.setenv("LLM_MODEL", "openai/llm-agent")
+    monkeypatch.delenv("LLM_API_BASE", raising=False)
+    rondes = [
+        [morceau(appel=appel_outil(0, "c1", "save_intake", '{"caller_name": "Ann"}'))],
+        [morceau("Thanks Ann. I've booked your consultation for Monday at 10 AM.")],
+        [morceau("Thanks Ann, your information is saved. Which day suits you?")],
+    ]
+
+    async def faux_acompletion(**kwargs):
+        ronde = rondes.pop(0)
+
+        async def flux():
+            for m in ronde:
+                yield m
+
+        return flux()
+
+    async def faux_outil(nom, arguments):
+        return {"status": "received", "case_id": "x"}
+
+    monkeypatch.setattr(agent_vocal.litellm, "acompletion", faux_acompletion)
+    monkeypatch.setattr(agent_vocal, "executer_outil", faux_outil)
+
+    async def scenario():
+        return [p async for p in agent_vocal.phrases_llm([{"role": "user", "content": "Hi"}], [])]
+
+    phrases = asyncio.run(scenario())
+    assert not any("booked" in p for p in phrases)
+    assert any("saved" in p for p in phrases)
+
+
+def test_l_annonce_en_espagnol_est_reconnue():
+    assert agent_vocal.ANNONCE_RESERVATION.search("Su consulta quedó reservada para el lunes.")
+    assert agent_vocal.ANNONCE_RESERVATION.search("Listo, ya le agendé la cita.")
+    assert not agent_vocal.ANNONCE_RESERVATION.search("¿Qué día le conviene?")
+
+
+def test_le_nombre_de_jours_l_emporte_et_ne_peut_etre_negatif():
+    donnees = agent_vocal.normaliser_arguments(
+        "save_intake", {"accident_date": "2020-01-01", "accident_days_ago": 2}
+    )
+    assert donnees["accident_date"] != "2020-01-01"
+    resultat = asyncio.run(agent_vocal.executer_outil("save_intake", '{"accident_days_ago": -3}'))
+    assert resultat == {"error": "accident_days_ago cannot be negative"}
+
+
+def test_la_salutation_annonce_l_enregistrement():
+    assert "recorded and transcribed" in agent_vocal.SALUTATION
+    assert "español" in agent_vocal.SALUTATION
 
 
 def test_les_jours_relatifs_sont_calcules_par_le_code():
