@@ -1,5 +1,6 @@
 # Image de la passerelle (Python 3.14). L'utilisateur n'est pas root.
-FROM python:3.14-slim
+# Image de base épinglée par digest (relevé le 22 déc. 2026) : une reconstruction donne la même base.
+FROM python:3.14-slim@sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY requirements.txt .
