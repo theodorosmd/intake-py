@@ -2,7 +2,9 @@
 
 import asyncio
 import json
-from datetime import date
+from datetime import date, timedelta
+
+import pytest
 
 import agent_vocal
 from evals import rejeu
@@ -77,6 +79,16 @@ def test_transcription_erronee_une_seule_fois():
     assert rejeu.entendre("No, Theodore!", {"Theodore": "Tilda"}, deja) == "No, Theodore!"
 
 
+def jour_ouvre():
+    import calendrier
+    from main import aujourdhui_ny
+
+    jour = aujourdhui_ny() + timedelta(days=7)
+    while not calendrier.ouvre(jour):
+        jour += timedelta(days=1)
+    return jour
+
+
 def test_un_appel_complet_rejoue_avec_les_vrais_outils(monkeypatch):
     """Faux appelant + faux LLM, mais vraie passerelle en mémoire."""
     repliques = iter(["Hi, I'm Maria.", "Monday 10 AM please.", rejeu.RACCROCHE])
@@ -87,7 +99,7 @@ def test_un_appel_complet_rejoue_avec_les_vrais_outils(monkeypatch):
     async def faux_llm(historique, faits=None):
         if "Monday" in historique[-1]["content"]:
             args = {"caller_name": "Maria", "phone": "+15550100001",
-                    "preferred_date": "2026-10-19", "preferred_hour": 10}
+                    "preferred_date": jour_ouvre().isoformat(), "preferred_hour": 10}
             resultat = await agent_vocal.executer_outil("book_consultation", json.dumps(args))
             if faits is not None:
                 faits.append("[done]")
@@ -98,6 +110,9 @@ def test_un_appel_complet_rejoue_avec_les_vrais_outils(monkeypatch):
     monkeypatch.setattr(rejeu, "replique_appelant", faux_appelant)
     monkeypatch.setattr(agent_vocal, "phrases_llm", faux_llm)
     monkeypatch.setattr(agent_vocal, "executer_outil", agent_vocal.executer_outil)
+    # En CI la suite tourne sur la base de test, que conftest vide déjà : la garde du rejeu
+    # (testée à part) est levée ici.
+    monkeypatch.setattr(rejeu, "exiger_memoire", lambda: None)
     tours = asyncio.run(rejeu.jouer({"appelant": "Maria"}))
     assert len(tours) == 2
     assert tours[1]["outils"][0]["resultat"]["status"] == "booked"
@@ -164,3 +179,10 @@ def test_les_scenarios_de_connaissances_citent_des_sections_qui_existent():
     for s in scenarios:
         for source in s.get("attendu", {}).get("sources_attendues", []):
             assert source in ids, (s["id"], source)
+
+
+def test_rejeu_refuse_une_vraie_base(monkeypatch):
+    # Sans cette garde, remettre_a_zero viderait la base pointée par DATABASE_URL.
+    monkeypatch.setattr(rejeu.main, "STOCKAGE", object())
+    with pytest.raises(SystemExit, match="real database"):
+        rejeu.remettre_a_zero()

@@ -1,5 +1,6 @@
 import pytest
 
+import interne
 from stockage import STOCKAGE
 
 
@@ -15,3 +16,21 @@ def _stockage_pret():
     STOCKAGE.preparer()
     STOCKAGE.vider()
     yield
+
+
+@pytest.fixture(autouse=True)
+def _jeton_interne(monkeypatch):
+    """Les routes internes (/intake, /consultations…) demandent le jeton de l'agent : les tests
+    jouent l'agent. Ceux qui vérifient le refus retirent l'en-tête eux-mêmes."""
+    from fastapi.testclient import TestClient
+
+    import main
+
+    origine = TestClient.request
+
+    def avec_jeton(self, method, url, *args, headers=None, **kwargs):
+        headers = {interne.ENTETE: interne.JETON, **(headers or {})}
+        return origine(self, method, url, *args, headers=headers, **kwargs)
+
+    monkeypatch.setattr(TestClient, "request", avec_jeton)
+    yield main

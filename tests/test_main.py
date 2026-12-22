@@ -1,15 +1,16 @@
-from datetime import date, timedelta
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
-from main import IntakeCase, app, is_urgent
+import main
+from main import IntakeCase, app, aujourdhui_ny, is_urgent
 
 client = TestClient(app)
 
 
 def il_y_a(jours: int) -> str:
     """Date d'il y a N jours, au format texte '2026-10-14'."""
-    return (date.today() - timedelta(days=jours)).isoformat()
+    return (aujourdhui_ny() - timedelta(days=jours)).isoformat()
 
 
 def dossier(**changements):
@@ -77,3 +78,22 @@ def test_limite_14_jours_pas_urgent():
 def test_pas_blesse_pas_urgent():
     c = IntakeCase.model_validate(dossier(injured=False, accident_date=il_y_a(1)))
     assert is_urgent(c) is False
+
+
+def test_accident_dans_le_futur_refuse():
+    reponse = client.post("/intake", json=dossier(accident_date=il_y_a(-3)))
+    assert reponse.status_code == 422
+
+
+def test_le_numero_est_range_en_e164():
+    reponse = client.post("/intake", json=dossier(phone="(555) 123-4567"))
+    case_id = reponse.json()["case_id"]
+    assert len(case_id) == 32
+    assert main.STOCKAGE.dossier(case_id)["phone"] == "+15551234567"
+
+
+def test_un_meme_appel_n_a_qu_un_dossier():
+    premier = client.post("/intake", json=dossier(call_id="v3:un")).json()["case_id"]
+    second = client.post("/intake", json=dossier(call_id="v3:un", caller_name="Jon Miller")).json()["case_id"]
+    assert premier == second
+    assert main.STOCKAGE.dossier(premier)["caller_name"] == "Jon Miller"

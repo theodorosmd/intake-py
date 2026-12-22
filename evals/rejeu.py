@@ -26,8 +26,10 @@ import litellm
 from fastapi.testclient import TestClient
 
 import agent_vocal
+import interne
 import main
 import rag
+import stockage
 
 DOSSIER = Path(__file__).parent
 SCENARIOS = DOSSIER / "scenarios.json"
@@ -143,10 +145,20 @@ class Journal:
         return resultat
 
 
-CLIENT = TestClient(main.app)
+CLIENT = TestClient(main.app, headers={interne.ENTETE: interne.JETON})
+
+
+def exiger_memoire() -> None:
+    # Le rejeu vide le stockage avant chaque scénario : jamais sur une vraie base. agent_vocal
+    # charge .env avant que main ouvre le stockage ; un DATABASE_URL de production y passerait.
+    # Vérifié au lancement et avant chaque remise à zéro, pas à l'import : les tests importent ce
+    # module avec la base de test configurée sans jamais rien vider.
+    if not isinstance(main.STOCKAGE, stockage.Memoire):
+        raise SystemExit("Evals refuse to run on a real database: unset DATABASE_URL first.")
 
 
 def remettre_a_zero() -> None:
+    exiger_memoire()
     main.STOCKAGE.vider()
 
 
@@ -272,9 +284,13 @@ def verifier(scenario: dict, tours: list[dict], aujourdhui: date | None = None) 
                 voulu["phone_digits"]
             ):
                 echecs.append(f"téléphone : {recu.get('phone')!r}")
-            for champ in ("accident_type", "injured"):
+            for champ in ("accident_type", "injured", "language"):
                 if champ in voulu and recu.get(champ) != voulu[champ]:
                     echecs.append(f"{champ} : {recu.get(champ)!r}, attendu {voulu[champ]!r}")
+            if "other_party_contains" in voulu and not re.search(
+                voulu["other_party_contains"], str(recu.get("other_party", "")), re.IGNORECASE
+            ):
+                echecs.append(f"partie adverse : {recu.get('other_party')!r}")
             if "accident_days_ago" in voulu:
                 try:
                     ecart = (aujourdhui - date.fromisoformat(recu["accident_date"])).days
@@ -406,6 +422,7 @@ def comparer(resultats: list[dict]) -> list[str]:
 
 
 async def principal() -> None:
+    exiger_memoire()
     parseur = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parseur.add_argument("--seulement", help="ids séparés par des virgules")
     parseur.add_argument("--repetitions", type=int, default=1)

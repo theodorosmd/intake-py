@@ -46,7 +46,10 @@ class Morceau:
 
     @property
     def empreinte(self) -> str:
-        return hashlib.sha256(self.texte.encode()).hexdigest()
+        # Le modèle fait partie de l'empreinte : en changer recalcule tout l'index, au lieu de
+        # comparer des vecteurs de deux modèles différents (scores sans aucun sens).
+        modele = os.getenv("EMBEDDING_MODEL", "openai/text-embedding-3-small")
+        return hashlib.sha256(f"{modele}\n{self.texte}".encode()).hexdigest()
 
 
 def _slug(titre: str) -> str:
